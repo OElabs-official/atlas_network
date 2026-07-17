@@ -152,15 +152,78 @@ pub async fn set_dyn_forward_rule(rule: data::DynForwardRule, state: Arc<AppStat
     format!("Hijack Update: {} -> {}\n", domain, ip)
 }
 
-/*
-### `port_service.rs` 核心设计说明
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
 
-1. **Lazy Binding (延迟绑定)**：
-   `target` 依然保持字符串形式（如 "node-b.atlas:80"）。只有当真实的 TCP 连接请求进来时，程序才会去 `device_map` 里寻找 `node-b.atlas` 对应的 IP。这意味着你可以在不重启转发任务的情况下，动态更新域名的指向。
+    fn make_state() -> Arc<AppState> {
+        Arc::new(AppState {
+            managed_tasks: Arc::new(Mutex::new(HashMap::new())),
+            device_map: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
 
-2. **单一数据源**：
-   移除了 `SystemInfo` 的展示。现在 `device_map` 变成了一个极其纯粹的 DNS 劫持表（String -> String）。
+    #[tokio::test]
+    async fn test_add_and_view_rule() {
+        let state = make_state();
 
-3. **并发安全**：
-   使用 `RwLock` 处理域名映射表，允许多个连接并发读取解析结果，而只在 IP 变更时进行写锁定。
-*/
+        let result = add_port_service(19_999, "127.0.0.1:12345".to_string(), state.clone()).await;
+        assert!(result.contains("Success"), "Add should succeed: {result}");
+
+        let snapshot = view_rules(state.clone()).await;
+        assert!(snapshot.contains("19999"), "view_rules should contain port: {snapshot}");
+        assert!(snapshot.contains("active_forwards"), "view_rules should have active_forwards key: {snapshot}");
+    }
+
+    #[tokio::test]
+    async fn test_delete_nonexistent_port() {
+        let state = make_state();
+
+        let result = delete_port_service(19_998, state.clone()).await;
+        assert!(result.contains("not active"), "Delete nonexistent should say not active: {result}");
+    }
+
+    #[tokio::test]
+    async fn test_add_delete_roundtrip() {
+        let state = make_state();
+
+        let r1 = add_port_service(19_997, "127.0.0.1:11111".to_string(), state.clone()).await;
+        assert!(r1.contains("Success"), "First add should succeed: {r1}");
+
+        let r2 = delete_port_service(19_997, state.clone()).await;
+        assert!(r2.contains("stopped"), "Delete should stop: {r2}");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let snapshot = view_rules(state.clone()).await;
+        assert!(!snapshot.contains("19997"), "Port should be gone after delete: {snapshot}");
+    }
+
+    #[tokio::test]
+    async fn test_view_rules_json_format() {
+        let state = make_state();
+
+        let snapshot = view_rules(state.clone()).await;
+        assert!(snapshot.contains("active_forwards"), "Must have active_forwards: {snapshot}");
+        assert!(snapshot.contains("hijacking_cache"), "Must have hijacking_cache: {snapshot}");
+
+        let rules: serde_json::Value = serde_json::from_str(&snapshot).expect("valid JSON");
+        assert!(rules.get("active_forwards").is_some());
+        assert!(rules.get("hijacking_cache").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_set_dyn_forward_rule() {
+        let state = make_state();
+
+        let rule = data::DynForwardRule {
+            target_domain: "test.atlas".to_string(),
+            cached_ip: Some("192.168.1.1".to_string()),
+        };
+        let result = set_dyn_forward_rule(rule, state.clone()).await;
+        assert!(result.contains("Hijack Update"), "Should update: {result}");
+
+        let map = state.device_map.read().await;
+        assert_eq!(map.get("test.atlas"), Some(&"192.168.1.1".to_string()));
+    }
+}
