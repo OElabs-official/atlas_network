@@ -12,8 +12,15 @@ impl DevicesTable {
     pub fn render(&self, state: &AppState, frame: &mut Frame, area: Rect) {
         let block = Block::default().borders(Borders::ALL).title(" Devices ");
 
-        // Read device_map synchronously via blocking_read inside terminal.draw callback
-        let map = state.device_map.blocking_read();
+        // Try to read device_map without blocking (avoids panic on single-threaded runtimes)
+        let map = match state.device_map.try_read() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let empty = Paragraph::new(Line::from("No device mappings")).block(block);
+                frame.render_widget(empty, area);
+                return;
+            }
+        };
 
         if map.is_empty() {
             let empty = Paragraph::new(Line::from("No device mappings")).block(block);
