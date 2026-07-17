@@ -50,3 +50,8 @@
 - `Clear` widget renders a transparent overlay; place under modal Block for dimming effect
 - `Rect::inner(Margin { horizontal, vertical })` for padding inside a widget area
 - `ratatui::style::Stylize` provides `.fg()`, `.bg()`, `.add_modifier()` on styled content types
+- `RulesTable.render(&self, ...)` and `DevicesTable.render(&self, ...)` are instance methods (not static). Must call via method syntax: `RulesTable.render(...)` — NOT `RulesTable::render(&self, ...)` (associated function syntax will error with "argument #1 missing"). Unit struct values can be used directly as `RulesTable` (Rust auto-refs to `&RulesTable` for `&self` methods).
+- `tokio::time::interval` works alongside `EventStream` in `tokio::select!` for auto-refresh tick without spawning separate tasks — just add a separate `_ = refresh_clock.tick() =>` arm
+- `ratatui::widgets::Clear` imported from `ratatui::widgets` renders a transparent overlay; use `frame.render_widget(Clear, area)` behind any modal Block to dim the background
+- `Rect` centering math: use `area.x + area.width / 4` and `area.y + area.height / 4` (not just `area.width / 4`) because `area.x` and `area.y` may be nonzero for sub-areas
+- `managed_tasks.try_lock().map_or(0, |t| t.len())` safely counts rules without blocking; use `saturating_sub(1)` to clamp Down navigation
