@@ -4,7 +4,7 @@ use directories::ProjectDirs;
 
 // --- 配置模板 (带注释的硬编码字符串) ---
 
-const DEVICE_TEMPLATE: &str = r#"# node_name: 节点唯一识别名
+#[deprecated]const DEVICE_TEMPLATE: &str = r#"# node_name: 节点唯一识别名
 node_name: "Android Device"
 # services: 本机运行并允许被发现的服务列表
 services:
@@ -17,6 +17,14 @@ services:
 - port: 13670
   info: “Miniserve”
 "#;
+
+const SYSTEM_TEMPLATE: &str = r#"# 本设备信息 (用于向集群声明身份)
+domain: "s25u.oelabs"
+services:
+  - ["Vite", 15173]
+  - ["“Miniserve”", 13670]
+"#;
+
 
 const STATIC_TEMPLATE: &str = r#"# 静态转发规则 (default_port.yaml)
 # mode: direct (TCP 转发) | pingora (代理转发)
@@ -44,7 +52,7 @@ forwards:
 
 "#;
 
-const DYNAMIC_TEMPLATE: &str = r#"# 动态映射规则 (dynport.yaml)
+#[deprecated]const DYNAMIC_TEMPLATE: &str = r#"# 动态映射规则 (dynport.yaml)
 # 自动匹配发现的节点并将指定服务映射到本地端口
 dyn_forwards:
   - device_name: "remote-node-01"
@@ -52,7 +60,11 @@ dyn_forwards:
     listen_port: 9090
 "#;
 
-// --- 路径与初始化逻辑 ---
+// --- 配置文件名常量 ---
+pub const SYSTEM_FILE: &str = "system_info.yaml";
+pub const STATIC_FILE: &str = "default_port.yaml";
+
+// --- 路径管理与初始化逻辑 ---
 
 pub fn get_config_dir() -> PathBuf {
     let proj_dirs = ProjectDirs::from("org", "oelabs", "atlas_network")
@@ -65,7 +77,6 @@ pub fn get_config_dir() -> PathBuf {
     config_dir.to_path_buf()
 }
 
-/// 确保文件存在，不存在则初始化模板
 fn ensure_config(filename: &str, template: &str) -> PathBuf {
     let path = get_config_dir().join(filename);
     if !path.exists() {
@@ -74,46 +85,14 @@ fn ensure_config(filename: &str, template: &str) -> PathBuf {
     path
 }
 
-// 文件名常量
-pub const DEVICE_FILE: &str = "devices_port.yaml";
-pub const STATIC_FILE: &str = "default_port.yaml";
-pub const DYNAMIC_FILE: &str = "dynport.yaml";
+// --- 数据结构定义 ---
 
-// --- 基础数据结构 ---
-
+/// 设备信息：仅存储，用于被其它设备查询或上报
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ServiceInfo {
-    pub port: u16,
-    pub info: String,
+pub struct SystemInfo {
+    pub domain: String,               // 设备名（建议域名格式）
+    pub services: Vec<(String, u16)>, // 服务名与端口元组
 }
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct DeviceConfig {
-    pub node_name: String,
-    pub services: Vec<ServiceInfo>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct DeviceInfo {
-    pub ip: String,
-    pub services: Vec<ServiceInfo>,
-}
-
-impl DeviceConfig {
-    pub fn load_default() -> Result<Self, io::Error> {
-        let path = ensure_config(DEVICE_FILE, DEVICE_TEMPLATE);
-        let content = fs::read_to_string(path)?;
-        serde_yaml::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-    }
-
-    pub fn save_default(&self) -> Result<(), io::Error> {
-        let path = get_config_dir().join(DEVICE_FILE);
-        let content = serde_yaml::to_string(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(path, content)
-    }
-}
-
-// --- 静态转发配置 ---
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -122,10 +101,11 @@ pub enum ForwardMode {
     Pingora,
 }
 
+/// 通用转发规则
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AutoForwardRule {
     pub listen_port: u16,
-    pub target: String,
+    pub target: String,      // 格式为 "IP:PORT" 或 "DOMAIN:PORT"
     pub mode: ForwardMode,
     pub description: String,
 }
@@ -133,6 +113,23 @@ pub struct AutoForwardRule {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ForwardConfig {
     pub forwards: Vec<AutoForwardRule>,
+}
+
+/// 运行时动态增减的域名劫持规则 (内存缓存)
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DynForwardRule {
+    pub target_domain: String,     // 目标虚拟域名 (如 node-b.atlas)
+    pub cached_ip: Option<String>, // 劫持匹配到的最新真实 IP
+}
+
+// --- 实现逻辑 ---
+
+impl SystemInfo {
+    pub fn load_default() -> Result<Self, io::Error> {
+        let path = ensure_config(SYSTEM_FILE, SYSTEM_TEMPLATE);
+        let content = fs::read_to_string(path)?;
+        serde_yaml::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
 }
 
 impl ForwardConfig {
@@ -143,39 +140,23 @@ impl ForwardConfig {
     }
 }
 
-// --- 动态转发配置 ---
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct DynForwardRule {
-    pub device_name: String,
-    pub service_info: String,
-    pub listen_port: u16,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct DynConfig {
-    pub dyn_forwards: Vec<DynForwardRule>,
-}
-
-impl DynConfig {
-    pub fn load_default() -> Result<Self, io::Error> {
-        let path = ensure_config(DYNAMIC_FILE, DYNAMIC_TEMPLATE);
-        let content = fs::read_to_string(path)?;
-        serde_yaml::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-    }
-}
-
 /*
-### `data.rs` 公开接口大纲
+### `data.rs` 重构大纲
 
-| 名称 | 类型 | 核心字段 | 功能说明 |
+| 名称 | 类型 | 存储位置 | 功能描述 |
 | :--- | :--- | :--- | :--- |
-| **`ServiceInfo`** | `struct` | `port, info` | 描述单个服务的端口与功能说明 |
-| **`DeviceConfig`** | `struct` | `node_name, services` | 本机公开服务的配置模型 |
-| **`DeviceInfo`** | `struct` | `ip, services` | 内存中存储的远程设备实时状态 |
-| **`ForwardConfig`** | `struct` | `forwards` | 对应 `default_port.yaml` 的静态转发规则集 |
-| **`DynConfig`** | `struct` | `dyn_forwards` | 对应 `dynport.yaml` 的动态设备映射规则集 |
-| **`ForwardMode`** | `enum` | `Direct / Pingora` | 标注转发的技术实现路径 |
+| **`SYSTEM_FILE`** | `const` | - | 常量文件名: `system_info.yaml` |
+| **`STATIC_FILE`** | `const` | - | 常量文件名: `default_port.yaml` |
+| **`SystemInfo`** | `struct` | 磁盘/内存 | 本机“名片”，包含域名及服务列表，用于对外宣告。 |
+| **`AutoForwardRule`** | `struct` | 磁盘/内存 | 核心转发逻辑描述，`target` 支持动态域名解析。 |
+| **`ForwardConfig`** | `struct` | 磁盘 | 静态转发规则的持久化集合。 |
+| **`DynForwardRule`** | `struct` | **仅内存** | 存储劫持目标的当前解析状态。 |
+| **`ForwardMode`** | `enum` | - | 转发技术选择 (`direct` 为四层，`pingora` 为七层)。 |
 
-这样整理后，代码模块化程度更高，当你之后需要增加 `Pingora` 相关的配置字段时，可以直接在 `ForwardMode` 相关的结构体下扩展。
- */
+---
+
+### 设计亮点
+1. **零功能占用**：`system_info.yaml` 在本地仅作为数据源，避免了本地逻辑与全局发现逻辑的耦合。
+2. **多态 Target**：`AutoForwardRule.target` 的设计允许用户在配置文件中直接写域名，由 `port_service` 模块实现透明劫持。
+3. **运行时一致性**：`DynForwardRule` 专注于缓存劫持结果，使得 IP 漂移对上层转发逻辑完全透明。
+*/
