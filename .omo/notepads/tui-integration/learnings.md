@@ -1,0 +1,52 @@
+# TUI Integration — Learnings
+
+## Architecture Decision (Critical)
+- **TWO std::thread**: `#[ntex::main]` MUST NOT be migrated to `#[tokio::main]`
+- `#[ntex::main]` creates a `current_thread` SINGLE-THREAD runtime
+- `tokio::spawn()` will PANIC inside it (no Handle exposed)
+- `ntex::rt::spawn()` = `spawn_local` (same thread) — blocks HTTP workers
+- Pattern: ntex server runs in `std::thread::spawn` with `.disable_signals()`
+- TUI runs in `#[ntex::main]` thread via `tokio::select!` (NO spawn needed)
+- Shared state: `Arc<AppState>` across threads
+- Shutdown: `oneshot::channel` from TUI thread → ntex thread
+
+## Dependencies (Confirmed)
+- crossterm 0.29.0 with `event-stream` — `EventStream` IS available
+- ratatui 0.30.2 with `crossterm_0_29` — compatible (default)
+- NO new dependencies needed
+
+## Layout Design
+- Top (30%): Title "Atlas-Network Controller"
+- Middle (60%): Left = rules_table | Right = devices_table
+- Bottom (10%): Status bar
+
+## Gotchas
+- Port 1025 = ADMIN_BIND — reserved in add form
+- AppState.managed_tasks = HashMap<u16, (oneshot::Sender, ForwardRule)>
+- AppState.device_map = HashMap<String, String> (domain -> IP)
+- port_service.rs public API MUST NOT change
+
+## API Gotchas (crossterm 0.29 + ratatui 0.30)
+- `disable_raw_mode` / `enable_raw_mode` live in `crossterm::terminal`, NOT `crossterm::event`
+- `KeyEvent` is the key type (NOT `Key`) — fields: `.code: KeyCode`, `.modifiers: KeyModifiers`
+- `Layout`, `Rect`, `Constraint`, `Direction` are in `ratatui::layout`, NOT ratatui root
+- `Frame::size()` → DEPRECATED, use `Frame::area()` instead
+- `EventStream::next()` requires `use futures_util::stream::StreamExt`
+- `Text` constructor removed in ratatui 0.30 — use `Line::from("string")` instead
+- `run()` must return `io::Result<()>` (terminal errors propagate through `?`)
+- `Paragraph::new()` accepts `&[Line]` (slice of lines) for multi-line content
+- `Table::new(rows, constraints)` — constraints control column widths via `Constraint::Max/Min`
+- `Row::new(vec![...])` accepts `Vec<impl Into<Cell>>` (strings, Spans, Lines all work)
+- `frame.render(widget, area)` does NOT exist in ratatui 0.30.2 — use `frame.render_widget(widget, area)` (with `#[allow(deprecated)]` to suppress warning)
+- `AppState.managed_tasks` is `Arc<tokio::sync::Mutex<...>>` — use `try_lock()` in synchronous render loops to avoid blocking the event loop
+- `Constraint` is in `ratatui::layout`, same module as `Layout`, `Rect`, `Direction`
+- Inside `terminal.draw()` callback, `tokio::sync::RwLock::blocking_read()` is REQUIRED (cannot `.await` in synchronous render)
+- `ratatui::widgets::Table::new(rows, [Constraint, Constraint])` — second arg is column width constraints
+- `ratatui::widgets::Table::header(Row)` for column headers
+- `ratatui::widgets::Cell::from(&str)` for cell content
+- `ratatui::widgets::Row::new([Cell, Cell])` for table rows
+- `&str.style(Style)` requires `ratatui::style::Styled` trait in scope — `Stylize` alone is NOT enough (crossterm and ratatui both export `Stylize` which can shadow)
+- `Span::styled("text", Style::default().fg(Color::...))` is the safest styling pattern — avoids trait ambiguity entirely
+- `Clear` widget renders a transparent overlay; place under modal Block for dimming effect
+- `Rect::inner(Margin { horizontal, vertical })` for padding inside a widget area
+- `ratatui::style::Stylize` provides `.fg()`, `.bg()`, `.add_modifier()` on styled content types
