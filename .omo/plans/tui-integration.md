@@ -635,7 +635,7 @@ Max Concurrent: 3 (Wave 2)
   - Message: `feat(tui): add keyboard navigation and delete rule interaction`
   - Files: `src/tui/app.rs` (modified)
 
-- [ ] 8. **cargo test + 错误处理完善**
+- [x] 8. **cargo test + 错误处理完善**
 
   **What to do**:
   - 创建 `tests/tui_integration.rs` 测试:
@@ -702,10 +702,10 @@ Max Concurrent: 3 (Wave 2)
 
 ## Final Verification Wave (MANDATORY)
 
-- [ ] F1. **Plan Compliance Audit** — `oracle`
-- [ ] F2. **Code Quality Review** — `unspecified-high`
-- [ ] F3. **Real Manual QA** — `unspecified-high` (+ playwright if needed)
-- [ ] F4. **Scope Fidelity Check** — `deep`
+- [x] F1. **Plan Compliance Audit** — oracle — APPROVE
+- [x] F2. **Code Quality Review** — unspecified-high — APPROVE
+- [x] F3. **Real Manual QA** — unspecified-high — APPROVE
+- [x] F4. **Scope Fidelity Check** — deep — APPROVE
 
 ---
 

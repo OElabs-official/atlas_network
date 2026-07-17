@@ -8,18 +8,26 @@
       "plan_name": "tui-integration",
       "status": "active",
       "started_at": "2026-07-17T12:06:50.884Z",
-      "updated_at": "2026-07-17T13:01:38.064Z",
+      "updated_at": "2026-07-17T13:08:05.346Z",
       "session_ids": [
         "opencode:ses_09037eb9affez0sO5dJjK8KcfH",
         "opencode:ses_08fe0dd0dffexsLYPUGE5HkX6K",
         "opencode:ses_08fe0ac09ffe31qwmSVsAarIsa",
-        "opencode:ses_08fe07edaffeRg8JBb9J9nQljL"
+        "opencode:ses_08fe07edaffeRg8JBb9J9nQljL",
+        "opencode:ses_08fd31769ffeRIDEpNh955UmGc",
+        "opencode:ses_08fd2f3b8ffeavZOvr4ErAT2cu",
+        "opencode:ses_08fd2c3e9ffeXAFeGyu6mU45MD",
+        "opencode:ses_08fd29efdffe64vAeugBHMHQpt"
       ],
       "session_origins": {
         "opencode:ses_09037eb9affez0sO5dJjK8KcfH": "direct",
         "opencode:ses_08fe0dd0dffexsLYPUGE5HkX6K": "appended",
         "opencode:ses_08fe0ac09ffe31qwmSVsAarIsa": "appended",
-        "opencode:ses_08fe07edaffeRg8JBb9J9nQljL": "appended"
+        "opencode:ses_08fe07edaffeRg8JBb9J9nQljL": "appended",
+        "opencode:ses_08fd31769ffeRIDEpNh955UmGc": "appended",
+        "opencode:ses_08fd2f3b8ffeavZOvr4ErAT2cu": "appended",
+        "opencode:ses_08fd2c3e9ffeXAFeGyu6mU45MD": "appended",
+        "opencode:ses_08fd29efdffe64vAeugBHMHQpt": "appended"
       },
       "agent": "atlas",
       "task_sessions": {
@@ -74,6 +82,18 @@
           "status": "completed",
           "ended_at": "2026-07-17T13:01:38.064Z",
           "elapsed_ms": 36163
+        },
+        "final-wave:f1": {
+          "task_key": "final-wave:f1",
+          "task_label": "F1",
+          "task_title": "**Plan Compliance Audit** — `oracle`",
+          "session_id": "opencode:ses_08fd29efdffe64vAeugBHMHQpt",
+          "agent": "oracle",
+          "started_at": "2026-07-17T13:07:37.191Z",
+          "status": "completed",
+          "updated_at": "2026-07-17T13:08:05.346Z",
+          "ended_at": "2026-07-17T13:08:05.346Z",
+          "elapsed_ms": 28155
         }
       }
     }
@@ -81,18 +101,26 @@
   "active_plan": "/data/data/com.termux/files/home/code-x/atlas_network/.omo/plans/tui-integration.md",
   "started_at": "2026-07-17T12:06:50.884Z",
   "status": "active",
-  "updated_at": "2026-07-17T13:01:38.064Z",
+  "updated_at": "2026-07-17T13:08:05.346Z",
   "session_ids": [
     "opencode:ses_09037eb9affez0sO5dJjK8KcfH",
     "opencode:ses_08fe0dd0dffexsLYPUGE5HkX6K",
     "opencode:ses_08fe0ac09ffe31qwmSVsAarIsa",
-    "opencode:ses_08fe07edaffeRg8JBb9J9nQljL"
+    "opencode:ses_08fe07edaffeRg8JBb9J9nQljL",
+    "opencode:ses_08fd31769ffeRIDEpNh955UmGc",
+    "opencode:ses_08fd2f3b8ffeavZOvr4ErAT2cu",
+    "opencode:ses_08fd2c3e9ffeXAFeGyu6mU45MD",
+    "opencode:ses_08fd29efdffe64vAeugBHMHQpt"
   ],
   "session_origins": {
     "opencode:ses_09037eb9affez0sO5dJjK8KcfH": "direct",
     "opencode:ses_08fe0dd0dffexsLYPUGE5HkX6K": "appended",
     "opencode:ses_08fe0ac09ffe31qwmSVsAarIsa": "appended",
-    "opencode:ses_08fe07edaffeRg8JBb9J9nQljL": "appended"
+    "opencode:ses_08fe07edaffeRg8JBb9J9nQljL": "appended",
+    "opencode:ses_08fd31769ffeRIDEpNh955UmGc": "appended",
+    "opencode:ses_08fd2f3b8ffeavZOvr4ErAT2cu": "appended",
+    "opencode:ses_08fd2c3e9ffeXAFeGyu6mU45MD": "appended",
+    "opencode:ses_08fd29efdffe64vAeugBHMHQpt": "appended"
   },
   "plan_name": "tui-integration",
   "task_sessions": {
@@ -147,6 +175,18 @@
       "status": "completed",
       "ended_at": "2026-07-17T13:01:38.064Z",
       "elapsed_ms": 36163
+    },
+    "final-wave:f1": {
+      "task_key": "final-wave:f1",
+      "task_label": "F1",
+      "task_title": "**Plan Compliance Audit** — `oracle`",
+      "session_id": "opencode:ses_08fd29efdffe64vAeugBHMHQpt",
+      "agent": "oracle",
+      "started_at": "2026-07-17T13:07:37.191Z",
+      "status": "completed",
+      "updated_at": "2026-07-17T13:08:05.346Z",
+      "ended_at": "2026-07-17T13:08:05.346Z",
+      "elapsed_ms": 28155
     }
   },
   "agent": "atlas"
