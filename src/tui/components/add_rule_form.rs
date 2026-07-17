@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
@@ -33,15 +33,10 @@ impl AddRuleForm {
     }
 
     /// Render the modal overlay centered on screen.
-    ///
-    /// Inputs:
-    /// - `area`: the full frame area to draw into
-    /// - `error`: optional validation error message to show in red
-    pub fn render(&self, frame: &mut Frame, area: Rect, error: Option<&str>) {
-        // Draw a semi-transparent overlay behind the modal
+    pub fn render(&self, frame: &mut Frame, area: Rect, error: Option<&str>,
+                  listen_port: &str, host: &str, target_port: &str, cursor: usize) {
         frame.render_widget(Clear, area);
 
-        // Modal dimensions: ~60% width, ~40% height, centered
         let vertical = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -62,52 +57,45 @@ impl AddRuleForm {
 
         let modal_area = horizontal[1];
 
-        // Outer block with title
         let outer_block = Block::default()
             .borders(Borders::ALL)
             .title(" Add Forwarding Rule ");
-
         frame.render_widget(outer_block, modal_area);
 
-        // Inner content area (padded)
-        let inner = modal_area.inner(ratatui::layout::Margin {
+        let inner = modal_area.inner(Margin {
             horizontal: 1,
             vertical: 1,
         });
 
-        // Split inner into: [form fields, error spacer, action hints]
         let sections = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // Listen Port
-                Constraint::Length(1), // Target Host
-                Constraint::Length(1), // Target Port
-                Constraint::Min(0),    // spacer
-                Constraint::Length(1), // error or empty
-                Constraint::Length(1), // action hints
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(1),
             ])
             .split(inner);
 
-        // Input labels and value placeholders
-        let listen = Paragraph::new(Line::from(Span::styled(
-            "Listen Port: [____]",
-            Style::default().fg(Color::Yellow),
-        )));
-        frame.render_widget(listen, sections[0]);
+        let fields = [
+            ("Listen Port:", listen_port, 0),
+            ("Target Host: ", host, 1),
+            ("Target Port: ", target_port, 2),
+        ];
+        for (i, &(label, value, idx)) in fields.iter().enumerate() {
+            let placeholder = if value.is_empty() { "                    " } else { value };
+            let display = format!("{}[{}]", label, placeholder);
+            let style = if cursor == idx {
+                Style::default().fg(Color::White).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()}
+            ;
+            let line = Paragraph::new(Line::from(Span::styled(display, style)));
+            frame.render_widget(line, sections[i]);
+        }
 
-        let host = Paragraph::new(Line::from(Span::styled(
-            "Target Host:  [____]",
-            Style::default().fg(Color::Yellow),
-        )));
-        frame.render_widget(host, sections[1]);
-
-        let target = Paragraph::new(Line::from(Span::styled(
-            "Target Port:  [____]",
-            Style::default().fg(Color::Yellow),
-        )));
-        frame.render_widget(target, sections[2]);
-
-        // Error message (if any)
         if let Some(err) = error {
             let error_text = Paragraph::new(Line::from(Span::styled(
                 format!("Error: {err}"),
@@ -116,7 +104,6 @@ impl AddRuleForm {
             frame.render_widget(error_text, sections[4]);
         }
 
-        // Action hints footer
         let hints = Paragraph::new(Line::from(Span::styled(
             "  [Enter] Submit    [Esc] Cancel ",
             Style::default().fg(Color::Green),

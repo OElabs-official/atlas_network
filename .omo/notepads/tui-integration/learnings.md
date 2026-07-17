@@ -55,3 +55,11 @@
 - `ratatui::widgets::Clear` imported from `ratatui::widgets` renders a transparent overlay; use `frame.render_widget(Clear, area)` behind any modal Block to dim the background
 - `Rect` centering math: use `area.x + area.width / 4` and `area.y + area.height / 4` (not just `area.width / 4`) because `area.x` and `area.y` may be nonzero for sub-areas
 - `managed_tasks.try_lock().map_or(0, |t| t.len())` safely counts rules without blocking; use `saturating_sub(1)` to clamp Down navigation
+- Async functions (`add_port_service`, `delete_port_service`) cannot be called from sync `handle_key()` — use a `pending_*: Option<T>` pattern: store the request in handle_key, process it at the top of run()'s loop before the `tokio::select!` with `if let Some(v) = app.pending_*.take() { ... continue; }`
+- Status bar auto-dismiss: store `Option<(String, std::time::Instant)>` in App; in render(), compare `instant.elapsed() < Duration::from_secs(3)` to decide whether to show the message or dismiss it
+- `handle_key()` priority order: exit keys first, then mode-gated handlers (DeleteConfirm/AddRule), then Browse-mode default keys — ensures modal modes intercept Esc/y/n before they bubble to generic handling
+- Form input cycling: `form_cursor` (0=listen_port, 1=host, 2=target_port); Tab/Enter advances cursor, Enter on last field submits, Backspace deletes from current field, Char keys append to current field
+- `AddRuleForm::validate()` returns `Option<String>` — None means valid, Some(err) means validation failed with error message
+- Modal rendering order matters: render base layout first, then DeleteConfirm/shortcuts/AddRule modals on top (each modal uses `Clear` to wipe the area before drawing itself)
+- `std::time::Instant` for measuring elapsed time in App status messages — imported from std, not tokio
+- When `run()` needs `state` both for App::new and for pending operations, use `state.clone()` in App::new to avoid move
