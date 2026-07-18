@@ -15,6 +15,7 @@ use ratatui::{
 };
 use tokio::time::interval;
 
+use crate::html_fetch;
 use crate::port_service::AppState;
 use crate::tui::components::add_rule_form::AddRuleForm;
 use crate::tui::components::devices_table::DevicesTable;
@@ -26,6 +27,8 @@ pub enum Mode {
     Browse,
     AddRule,
     DeleteConfirm,
+    HtmlInput,
+    HtmlLoading,
 }
 
 /// Application state.
@@ -43,6 +46,17 @@ pub struct App {
     pub form_target_port: String,
     pub form_cursor: usize,
     pub form_error: Option<String>,
+
+    // HTML Tools tab fields
+    pub html_fetch_url: String,
+    pub html_fetch_cookies: String,
+    pub html_fetch_ua_index: usize,
+    pub html_fetch_cursor: usize,
+    pub html_fetch_html: String,
+    pub html_fetch_md: String,
+    pub html_fetch_showing_md: bool,
+    pub html_fetch_error: Option<String>,
+    pub pending_fetch: Option<()>,
 }
 
 impl App {
@@ -61,6 +75,17 @@ impl App {
             form_target_port: String::new(),
             form_cursor: 0,
             form_error: None,
+
+            // HTML Tools tab fields
+            html_fetch_url: String::new(),
+            html_fetch_cookies: String::new(),
+            html_fetch_ua_index: 0,
+            html_fetch_cursor: 0,
+            html_fetch_html: String::new(),
+            html_fetch_md: String::new(),
+            html_fetch_showing_md: false,
+            html_fetch_error: None,
+            pending_fetch: None,
         }
     }
 
@@ -142,6 +167,80 @@ impl App {
             }
         }
 
+        let html_uas = [
+            html_fetch::CHROME_UA,
+            html_fetch::FIREFOX_UA,
+        ];
+
+        if self.mode == Mode::HtmlLoading {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.mode = Mode::Browse;
+                    self.pending_fetch = None;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if self.mode == Mode::HtmlInput {
+            match key.code {
+                KeyCode::Esc => {
+                    self.mode = Mode::Browse;
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    match self.html_fetch_cursor {
+                        0 => { let _ = self.html_fetch_url.pop(); }
+                        1 => { let _ = self.html_fetch_cookies.pop(); }
+                        _ => {}
+                    }
+                    return true;
+                }
+                KeyCode::Tab => {
+                    if self.html_fetch_cursor < 2 {
+                        self.html_fetch_cursor += 1;
+                    } else {
+                        self.html_fetch_cursor = 0;
+                    }
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    if self.html_fetch_cursor == 2 {
+                        if key.code == KeyCode::Up {
+                            self.html_fetch_ua_index = self.html_fetch_ua_index.saturating_sub(1);
+                        } else {
+                            if self.html_fetch_ua_index < html_uas.len() - 1 {
+                                self.html_fetch_ua_index += 1;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                KeyCode::Enter | KeyCode::Char('\n') => {
+                    if self.html_fetch_cursor == 2 {
+                        self.mode = Mode::HtmlLoading;
+                        self.html_fetch_error = None;
+                        self.pending_fetch = Some(());
+                    } else {
+                        self.html_fetch_cursor += 1;
+                    }
+                    return true;
+                }
+                KeyCode::Char(c) => {
+                    if self.html_fetch_cursor != 2 {
+                        match self.html_fetch_cursor {
+                            0 => self.html_fetch_url.push(c),
+                            1 => self.html_fetch_cookies.push(c),
+                            _ => {}
+                        }
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         match key.code {
             KeyCode::Char('a') => {
                 self.form_listen_port.clear();
@@ -150,6 +249,10 @@ impl App {
                 self.form_cursor = 0;
                 self.form_error = None;
                 self.mode = Mode::AddRule;
+                return true;
+            }
+            KeyCode::Char('h') => {
+                self.mode = Mode::HtmlInput;
                 return true;
             }
             KeyCode::Char('?') => {
@@ -267,13 +370,19 @@ impl App {
                 self.form_cursor,
             );
         }
+
+        if self.mode == Mode::HtmlInput || self.mode == Mode::HtmlLoading {
+            self.render_html_tools(frame, farea);
+        }
     }
 
     fn render_status_hint(&self) -> &str {
         match self.mode {
-            Mode::Browse => "a: Add rule  |  x/Del: Delete  |  ?/Help: Shortcuts  |  q: Quit",
+            Mode::Browse => "a: Add rule  |  x/Del: Delete  |  h: HTML Tools  |  ?: Shortcuts  |  q: Quit",
             Mode::AddRule => "Tab/Enter: Next field  |  Esc: Cancel",
             Mode::DeleteConfirm => "Delete this rule?  (y/Enter: Yes  |  n/Esc: Cancel)",
+            Mode::HtmlInput => "Tab: Next field  |  Enter: Next/Fetch  |  ?: Shortcuts  |  q: Quit",
+            Mode::HtmlLoading => "Fetching... (Esc: Cancel)",
         }
     }
 
@@ -317,6 +426,76 @@ impl App {
         #[allow(deprecated)]
         frame.render_widget(para, modal_area);
     }
+
+    fn render_html_tools(&mut self, frame: &mut Frame, area: Rect) {
+        frame.render_widget(Clear, area);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Length(2),
+                Constraint::Length(2),
+                Constraint::Min(1),
+            ])
+            .split(area);
+
+        let html_uas = [
+            html_fetch::CHROME_UA,
+            html_fetch::FIREFOX_UA,
+        ];
+
+        let current_ua = html_uas[self.html_fetch_ua_index.min(html_uas.len() - 1)];
+
+        let cursor_prefix = if self.html_fetch_cursor == 0 { ">" } else { " " };
+        let url_text = format!("{} URL: {}", cursor_prefix, self.html_fetch_url);
+        let url_block = if self.mode == Mode::HtmlInput {
+            Block::default().borders(Borders::ALL).title(" HTML Tools (URL) ")
+        } else {
+            Block::default().borders(Borders::ALL).title(" HTML Tools (Fetching...) ")
+        };
+        let url_para = Paragraph::new(Line::from(url_text))
+            .style(Style::default().fg(if self.html_fetch_cursor == 0 { Color::Yellow } else { Color::White }))
+            .block(url_block);
+        #[allow(deprecated)]
+        frame.render_widget(url_para, chunks[0]);
+
+        let cursor_prefix = if self.html_fetch_cursor == 1 { ">" } else { " " };
+        let cookie_text = format!("{} Cookies: {}", cursor_prefix, self.html_fetch_cookies);
+        let cookie_block = Block::default().borders(Borders::ALL).title(" Cookie ");
+        let cookie_para = Paragraph::new(Line::from(cookie_text))
+            .style(Style::default().fg(if self.html_fetch_cursor == 1 { Color::Yellow } else { Color::White }))
+            .block(cookie_block);
+        #[allow(deprecated)]
+        frame.render_widget(cookie_para, chunks[1]);
+
+        let cursor_prefix = if self.html_fetch_cursor == 2 { ">" } else { " " };
+        let ua_text = format!("{} UA: {} ({})", cursor_prefix, current_ua, if self.html_fetch_cursor == 2 { "Up/Down to cycle" } else { "" });
+        let ua_block = Block::default().borders(Borders::ALL).title(" User-Agent ");
+        let ua_para = Paragraph::new(Line::from(ua_text))
+            .style(Style::default().fg(if self.html_fetch_cursor == 2 { Color::Yellow } else { Color::White }))
+            .block(ua_block);
+        #[allow(deprecated)]
+        frame.render_widget(ua_para, chunks[2]);
+
+        let content_text = if self.mode == Mode::HtmlLoading {
+            "Fetching... (press Esc to cancel)".to_string()
+        } else if let Some(ref err) = self.html_fetch_error {
+            format!("Error: {}", err)
+        } else if self.html_fetch_showing_md {
+            self.html_fetch_md.clone()
+        } else if !self.html_fetch_html.is_empty() {
+            self.html_fetch_html.clone()
+        } else {
+            "Output will appear here. Press Tab to navigate, Enter to advance/fetch.".to_string()
+        };
+        let output_title = if self.html_fetch_showing_md { " Markdown Output " } else { " HTML Output " };
+        let output_block = Block::default().borders(Borders::ALL).title(output_title);
+        let output_para = Paragraph::new(Line::from(content_text))
+            .style(Style::default().fg(if self.mode == Mode::HtmlLoading { Color::Yellow } else { Color::White }))
+            .block(output_block);
+        #[allow(deprecated)]
+        frame.render_widget(output_para, chunks[3]);
+    }
 }
 
 pub async fn run(state: Arc<AppState>) -> io::Result<()> {
@@ -352,6 +531,46 @@ pub async fn run(state: Arc<AppState>) -> io::Result<()> {
             app.form_target_port.clear();
             app.form_cursor = 0;
             app.form_error = None;
+            app.request_render();
+            continue;
+        }
+
+        if app.pending_fetch.take().is_some() {
+            let url = app.html_fetch_url.clone();
+            let cookies = html_fetch::parse_cookies(&app.html_fetch_cookies);
+            let html_uas = [
+                html_fetch::CHROME_UA,
+                html_fetch::FIREFOX_UA,
+            ];
+            let ua = html_uas[app.html_fetch_ua_index.min(html_uas.len() - 1)];
+
+            match html_fetch::normalize_url(&url) {
+                Ok(normalized) => {
+                    match html_fetch::fetch(&normalized, cookies.as_deref(), ua).await {
+                        Ok((_status, body)) => {
+                            app.html_fetch_html = body;
+                            match html_fetch::html_to_md(&app.html_fetch_html) {
+                                Ok(md) => { app.html_fetch_md = md; }
+                                Err(e) => { app.html_fetch_error = Some(format!("HTML to MD error: {}", e)); }
+                            }
+                            if let Some(domain) = html_fetch::extract_domain(&normalized) {
+                                let _ = html_fetch::save_to_cache(&domain, &app.html_fetch_html).await;
+                                if !app.html_fetch_md.is_empty() {
+                                    let _ = html_fetch::save_md_to_cache(&domain, &app.html_fetch_md).await;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            app.html_fetch_error = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    app.html_fetch_error = Some(e);
+                }
+            }
+
+            app.mode = Mode::HtmlInput;
             app.request_render();
             continue;
         }
