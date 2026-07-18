@@ -64,7 +64,7 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
         }
     } else if trimmed.contains("://") {
         // Has a scheme but not http(s)
-        return Err(format!("Unsupported URL scheme. Only http:// and https:// are allowed."));
+        return Err("Unsupported URL scheme. Only http:// and https:// are allowed.".to_string());
     }
     
     // No scheme — auto-prefix with https://

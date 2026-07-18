@@ -21,6 +21,11 @@ use crate::tui::components::add_rule_form::AddRuleForm;
 use crate::tui::components::devices_table::DevicesTable;
 use crate::tui::components::rules_table::RulesTable;
 
+const FETCH_UAS: [&str; 2] = [
+    html_fetch::CHROME_UA,
+    html_fetch::FIREFOX_UA,
+];
+
 /// Application display modes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -167,11 +172,6 @@ impl App {
             }
         }
 
-        let html_uas = [
-            html_fetch::CHROME_UA,
-            html_fetch::FIREFOX_UA,
-        ];
-
         if self.mode == Mode::HtmlLoading {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
@@ -210,7 +210,7 @@ impl App {
                         if key.code == KeyCode::Up {
                             self.html_fetch_ua_index = self.html_fetch_ua_index.saturating_sub(1);
                         } else {
-                            if self.html_fetch_ua_index < html_uas.len() - 1 {
+                            if self.html_fetch_ua_index < FETCH_UAS.len() - 1 {
                                 self.html_fetch_ua_index += 1;
                             }
                         }
@@ -226,6 +226,18 @@ impl App {
                         self.html_fetch_cursor += 1;
                     }
                     return true;
+                }
+                KeyCode::Char('x') => {
+                    if !self.html_fetch_html.is_empty() {
+                        if self.html_fetch_showing_md {
+                            self.html_fetch_showing_md = false;
+                        } else if let Ok(md) = html_fetch::html_to_md(&self.html_fetch_html) {
+                            self.html_fetch_md = md;
+                            self.html_fetch_showing_md = true;
+                        }
+                        return true;
+                    }
+                    return false;
                 }
                 KeyCode::Char(c) => {
                     if self.html_fetch_cursor != 2 {
@@ -381,7 +393,7 @@ impl App {
             Mode::Browse => "a: Add rule  |  x/Del: Delete  |  h: HTML Tools  |  ?: Shortcuts  |  q: Quit",
             Mode::AddRule => "Tab/Enter: Next field  |  Esc: Cancel",
             Mode::DeleteConfirm => "Delete this rule?  (y/Enter: Yes  |  n/Esc: Cancel)",
-            Mode::HtmlInput => "Tab: Next field  |  Enter: Next/Fetch  |  ?: Shortcuts  |  q: Quit",
+            Mode::HtmlInput => "Tab: Next field  |  Enter: Next/Fetch  |  x: Toggle HTML/MD  |  ?: Shortcuts  |  q: Quit",
             Mode::HtmlLoading => "Fetching... (Esc: Cancel)",
         }
     }
@@ -439,12 +451,7 @@ impl App {
             ])
             .split(area);
 
-        let html_uas = [
-            html_fetch::CHROME_UA,
-            html_fetch::FIREFOX_UA,
-        ];
-
-        let current_ua = html_uas[self.html_fetch_ua_index.min(html_uas.len() - 1)];
+        let current_ua = FETCH_UAS[self.html_fetch_ua_index.min(FETCH_UAS.len() - 1)];
 
         let cursor_prefix = if self.html_fetch_cursor == 0 { ">" } else { " " };
         let url_text = format!("{} URL: {}", cursor_prefix, self.html_fetch_url);
@@ -538,30 +545,47 @@ pub async fn run(state: Arc<AppState>) -> io::Result<()> {
         if app.pending_fetch.take().is_some() {
             let url = app.html_fetch_url.clone();
             let cookies = html_fetch::parse_cookies(&app.html_fetch_cookies);
-            let html_uas = [
-                html_fetch::CHROME_UA,
-                html_fetch::FIREFOX_UA,
-            ];
-            let ua = html_uas[app.html_fetch_ua_index.min(html_uas.len() - 1)];
+            let ua = FETCH_UAS[app.html_fetch_ua_index.min(FETCH_UAS.len() - 1)];
 
             match html_fetch::normalize_url(&url) {
                 Ok(normalized) => {
-                    match html_fetch::fetch(&normalized, cookies.as_deref(), ua).await {
-                        Ok((_status, body)) => {
-                            app.html_fetch_html = body;
-                            match html_fetch::html_to_md(&app.html_fetch_html) {
-                                Ok(md) => { app.html_fetch_md = md; }
-                                Err(e) => { app.html_fetch_error = Some(format!("HTML to MD error: {}", e)); }
-                            }
-                            if let Some(domain) = html_fetch::extract_domain(&normalized) {
-                                let _ = html_fetch::save_to_cache(&domain, &app.html_fetch_html).await;
-                                if !app.html_fetch_md.is_empty() {
-                                    let _ = html_fetch::save_md_to_cache(&domain, &app.html_fetch_md).await;
+                    let fetch_url = normalized.clone();
+                    let fetch_cookies = cookies.clone();
+                    let fetch_ua = ua.to_string();
+                    let fetch_handle = tokio::spawn(async move {
+                        html_fetch::fetch(&fetch_url, fetch_cookies.as_deref(), &fetch_ua).await
+                    });
+
+                    tokio::select! {
+                        result = fetch_handle => {
+                            match result {
+                                Ok(Ok((status, body))) if status >= 200 && status < 300 => {
+                                    app.html_fetch_html = body;
+                                    if let Ok(md) = html_fetch::html_to_md(&app.html_fetch_html) {
+                                        app.html_fetch_md = md;
+                                    }
+                                    if let Some(domain) = html_fetch::extract_domain(&normalized) {
+                                        let _ = html_fetch::save_to_cache(&domain, &app.html_fetch_html).await;
+                                        if !app.html_fetch_md.is_empty() {
+                                            let _ = html_fetch::save_md_to_cache(&domain, &app.html_fetch_md).await;
+                                        }
+                                    }
                                 }
+                                Ok(Ok((status, _))) => {
+                                    app.html_fetch_error = Some(format!("HTTP {} — content not saved", status));
+                                }
+                                Ok(Err(e)) => {
+                                    app.html_fetch_error = Some(format!("Fetch failed: {}", e));
+                                }
+                                Err(_) => {}
                             }
                         }
-                        Err(e) => {
-                            app.html_fetch_error = Some(e);
+                        maybe_event = reader.next() => {
+                            if let Some(Ok(Event::Key(key))) = maybe_event {
+                                if key.code == KeyCode::Esc {
+                                    app.html_fetch_error = Some("Cancelled".to_string());
+                                }
+                            }
                         }
                     }
                 }
