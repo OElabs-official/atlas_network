@@ -5,6 +5,7 @@ use tokio::sync::{Mutex, RwLock, oneshot};
 use ntex::web;
 
 mod data;
+mod html_fetch;
 mod port_service;
 mod tools;
 mod tui;
