@@ -288,7 +288,7 @@ impl Forwards {
 
     /// 占用集：仅已登记规则中 `ok == true` 的 (bind 形态, 端口)；
     /// 部分失败规则的失败端口不得占用。
-    fn occupied(&self) -> Vec<(BindMode, u16)> {
+    pub fn occupied(&self) -> Vec<(BindMode, u16)> {
         self.rules
             .iter()
             .flat_map(|r| {

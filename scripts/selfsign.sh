@@ -78,6 +78,33 @@ gen_leaf() {
   mv -f -- "${crt}.tmp" "$crt"
 }
 
+# 默认证书页：SAN = 固定 127.0.0.1 + 追加 IP 参数（域列表含 IP 条目时由换表回调重签）。
+gen_default() {
+  shift 2
+  gen_ca
+  local san="IP:127.0.0.1"
+  local ip
+  for ip in "$@"; do
+    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      san="${san},IP:${ip}"
+    fi
+  done
+  local key="${dir}/default.key"
+  local crt="${dir}/default.crt"
+  local csr="${dir}/default.csr.tmp"
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${key}.tmp" \
+    || { rm -f -- "${key}.tmp"; echo "默认叶私钥生成失败" >&2; exit 1; }
+  openssl req -new -key "${key}.tmp" -subj "/CN=default" \
+    -addext "subjectAltName=${san}" -out "${csr}" \
+    || { rm -f -- "${key}.tmp" "${csr}"; echo "默认叶CSR生成失败" >&2; exit 1; }
+  openssl x509 -req -in "${csr}" -CA "${dir}/ca.crt" -CAkey "${dir}/ca.key" \
+    -CAcreateserial -copy_extensions copy -days 820 -out "${crt}.tmp" \
+    || { rm -f -- "${key}.tmp" "${csr}" "${crt}.tmp"; echo "默认叶签发失败" >&2; exit 1; }
+  rm -f -- "${csr}"
+  mv -f -- "${key}.tmp" "$key"
+  mv -f -- "${crt}.tmp" "$crt"
+}
+
 cmd="${1:-}"
 dir="${2:-}"
 case "$cmd" in
@@ -92,6 +119,12 @@ case "$cmd" in
       usage
     fi
     gen_leaf "${3:-}"
+    ;;
+  default)
+    if [ -z "$dir" ]; then
+      usage
+    fi
+    gen_default "$@"
     ;;
   *)
     usage

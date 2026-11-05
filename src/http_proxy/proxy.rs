@@ -529,6 +529,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 pub mod tests_public {
     use std::sync::Arc;
 

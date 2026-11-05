@@ -157,6 +157,11 @@ impl Proxies {
         self.spawner = spawner;
     }
 
+    /// 对端占用快照槽句柄（T4 handler 变更后刷新用）。
+    pub fn peer_slot(&self) -> Arc<RwLock<Vec<u16>>> {
+        Arc::clone(&self.peer)
+    }
+
     /// 换装对端占用快照槽（T4 API 层互注位；双向跨表核对由调用方组织）。
     pub fn set_peer(&mut self, peer: Arc<RwLock<Vec<u16>>>) {
         self.peer = peer;

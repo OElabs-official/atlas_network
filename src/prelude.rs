@@ -41,6 +41,12 @@ pub struct AppState {
     pub identity: Identity,
     pub peers: crate::operator::discovery::PeerTable,
     pub forwards: Arc<tokio::sync::Mutex<crate::port_forwards::Forwards>>,
+    /// 反代注册表（T4 接线）；证书面不可用时为 None（代理面降级，仅登记不监听）。
+    pub proxies: Option<Arc<tokio::sync::Mutex<crate::http_proxy::Proxies>>>,
+    /// 域名证书库（T3/T4）。
+    pub domains: Arc<crate::http_proxy::domain::DomainStore>,
+    /// 反代监听属主（serving 派生 + remove 的 graceful 停）；证书面不可用时为 None。
+    pub proxy_spawner: Option<Arc<crate::http_proxy::proxy::TlsSpawner>>,
 }
 
 impl Identity {

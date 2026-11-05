@@ -122,6 +122,16 @@ impl DomainStore {
         self
     }
 
+    /// 证书目录（reload 闭包重签发/重建用）。
+    pub fn certs_dir(&self) -> &Path {
+        &self.certs
+    }
+
+    /// 域名列表文件路径（reload 闭包重读用）。
+    pub fn json_path(&self) -> &Path {
+        &self.json
+    }
+
     /// 域名列表快照（已排序）。
     pub async fn list(&self) -> Vec<String> {
         self.domains.read().await.clone()
