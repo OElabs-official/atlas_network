@@ -3,7 +3,8 @@ name = "atlas_network"
 version = "0.2.0"
 edition = "2024"
 [dependencies]
-ntex = { version = "4.6.0", features = ["tokio"] }
+ntex = { version = "4.6.0", features = ["tokio", "openssl"] }
+openssl = "0.10.82"
 ntex-files = "4.3.0"
 #ntex-connect = "1.1.0"
 tokio = { version = "1.54.1", features = ["full"] }
@@ -19,3 +20,6 @@ directories = "6.0.0"
 reqwest = { version = "0.12", features = ["default-tls"] }
 html-to-markdown-rs = "3.19.1"
 uuid = { version = "1.29.0", features = ["v4"] }
+
+[dev-dependencies]
+tokio-openssl = "0.6.5"

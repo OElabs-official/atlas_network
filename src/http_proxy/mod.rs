@@ -22,6 +22,8 @@
 
 pub mod spec;
 pub mod domain;
+pub mod proxy;
+pub mod tls;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -272,6 +274,7 @@ impl Proxies {
         };
         let rule = self.rules.remove(idx);
         if startable(rule.outer_port)
+            && rule.enabled
             && let Err(e) = (self.spawner)(&ProxyEvent::Stop {
                 outer: rule.outer_port,
             })
@@ -347,7 +350,7 @@ impl Proxies {
                 rule.spec,
                 reserved_msg()
             ));
-        } else if startable(rule.outer_port) {
+        } else if startable(rule.outer_port) && rule.enabled {
             let event = ProxyEvent::Start {
                 outer: rule.outer_port,
                 backend: format!("{}:{}", rule.src_addr, rule.inner_port),

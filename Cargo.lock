@@ -168,11 +168,13 @@ dependencies = [
  "ntex",
  "ntex-cors",
  "ntex-files",
+ "openssl",
  "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-openssl",
  "uuid",
 ]
 
@@ -1553,6 +1555,7 @@ dependencies = [
  "ntex-service",
  "ntex-tls",
  "ntex-util",
+ "openssl",
  "pin-project-lite",
  "regex",
  "serde",
@@ -1855,7 +1858,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9e265926128e8b64c56fb9e8614685f68ddb6eae9065453e08fc81d4f81e38e"
 dependencies = [
  "base64 0.23.1",
+ "foreign-types-shared",
  "hex",
+ "libc",
  "log",
  "ntex-bytes",
  "ntex-error",
@@ -1863,6 +1868,8 @@ dependencies = [
  "ntex-net",
  "ntex-service",
  "ntex-util",
+ "openssl",
+ "openssl-sys",
  "thiserror",
  "windows-sys 0.61.2",
  "x509-parser",
@@ -2861,6 +2868,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
 dependencies = [
  "native-tls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-openssl"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59df6849caa43bb7567f9a36f863c447d95a11d5903c9cc334ba32576a27eadd"
+dependencies = [
+ "openssl",
+ "openssl-sys",
  "tokio",
 ]
 
