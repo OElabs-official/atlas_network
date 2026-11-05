@@ -6,10 +6,6 @@
 //! 左闭右开开区段 `a..b`；inner 单项且 outer 为 N>1 时目标端口自增
 //! `inner[i] = base + i`（checked_add 防溢出），outer 永不自增。
 
-// T3（Forwards 运行时）接线前，本模块在 bin 目标内尚无生产调用方，
-// 允许接口先行编译零告警；T3 落地后可移除。
-#![allow(dead_code)]
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// 单规则监听端口数上限。
