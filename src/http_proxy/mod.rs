@@ -21,6 +21,7 @@
 //! - spawner 为 T2 实装、T4 换线的事件缝（M1）：T1 仅钉事件/状态形并单测。
 
 pub mod spec;
+pub mod domain;
 
 use std::fs;
 use std::io::ErrorKind;
