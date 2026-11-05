@@ -324,13 +324,11 @@ impl Forwards {
     /// 1026 端口不 spawn，直接记 ok:false + 保留错误；取消句柄仅随绑定成功的
     /// 任务入册（绑定失败的任务已自行退出）。
     async fn spawn_rule(&mut self, id: u32, spec: &str, mappings: Vec<Mapping>) -> RuleState {
+        /// bind 结果回报三元组：（端口下标, 取消句柄, bind 回报接收端）。
+        type PendingBind = (usize, oneshot::Sender<()>, oneshot::Receiver<Result<(), io::Error>>);
         let mut ports: Vec<PortStatus> = Vec::with_capacity(mappings.len());
         let mut binds: Vec<(BindMode, u16)> = Vec::with_capacity(mappings.len());
-        let mut pending: Vec<(
-            usize,
-            oneshot::Sender<()>,
-            oneshot::Receiver<Result<(), io::Error>>,
-        )> = Vec::new();
+        let mut pending: Vec<PendingBind> = Vec::new();
         for m in mappings {
             binds.push((m.bind, m.listen));
             if m.listen == prelude::PORT {

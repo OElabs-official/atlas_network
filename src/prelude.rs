@@ -51,12 +51,11 @@ impl Identity {
     /// 读取已持久化的身份；缺失/损坏/为空时生成 UUID v4 并落盘。
     pub fn load_or_create() -> io::Result<Self> {
         let path = Self::file_path();
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(id) = serde_json::from_str::<Identity>(&content) {
-                if !id.identity.trim().is_empty() {
-                    return Ok(id);
-                }
-            }
+        if let Ok(content) = fs::read_to_string(&path)
+            && let Ok(id) = serde_json::from_str::<Identity>(&content)
+            && !id.identity.trim().is_empty()
+        {
+            return Ok(id);
         }
 
         let id = Self {

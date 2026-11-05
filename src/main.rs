@@ -5,6 +5,9 @@ use ntex::web;
 use tokio::sync::RwLock;
 
 mod api;
+// http-proxy T1 骨架：注册表 API 待 T2/T4 接线，接线前仅测试消费。
+#[expect(dead_code, reason = "T1 骨架缝：Proxies/事件形由 T2 spawner 实装、T4 接线后转正")]
+mod http_proxy;
 mod operator;
 mod port_forwards;
 mod prelude;
