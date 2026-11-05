@@ -6,6 +6,7 @@ use tokio::sync::RwLock;
 
 mod api;
 mod operator;
+mod port_forwards;
 mod prelude;
 
 use operator::discovery;
