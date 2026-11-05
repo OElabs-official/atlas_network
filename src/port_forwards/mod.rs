@@ -11,11 +11,6 @@
 //! - accept 分支必须 `match` Result（Err 退避继续，禁止 `Ok(..)=` 模式臂——
 //!   旧实现 `_deprecated_src/port_service.rs` 在 EMFILE 下会 panic）。
 
-// T4 接线（AppState.forwards + /forward 路由 + main 恢复）前，本模块在 bin
-// 目标内还没有从 `main` 出发的调用链，整模块按 dead_code 零告警编译；
-// 接线提交落地后移除本 allow（那时 spec.rs 早前移除的 allow 亦已自愈）。
-#![allow(dead_code)]
-
 pub mod spec;
 
 use std::collections::HashMap;

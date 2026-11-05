@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// 程序标识（与 Android/Termux 包命名空间一致）
 pub const PROGRAM: &str = "org.oelabs.atlas_network";
@@ -39,6 +40,7 @@ pub struct Identity {
 pub struct AppState {
     pub identity: Identity,
     pub peers: crate::operator::discovery::PeerTable,
+    pub forwards: Arc<tokio::sync::Mutex<crate::port_forwards::Forwards>>,
 }
 
 impl Identity {

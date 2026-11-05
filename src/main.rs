@@ -19,14 +19,24 @@ async fn main() -> std::io::Result<()> {
 
     // 身份先于一切初始化：self.json 缺失时生成 UUID v4 并持久化
     let identity = prelude::Identity::load_or_create()?;
+
+    // 转发规则：读 port.json 保号重放；恢复错误逐条告警、不致命
+    let mut fw = port_forwards::Forwards::load_default();
+    for e in fw.restore().await {
+        log::warn!("{e}");
+    }
+    let forwarded = fw.view().len();
+
     let state = Arc::new(prelude::AppState {
         identity: identity.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
+        forwards: Arc::new(tokio::sync::Mutex::new(fw)),
     });
 
     println!("=======================================");
     println!("   {} v{}", prelude::PROGRAM, prelude::VERSION);
     println!("   identity: {}", identity.identity);
+    println!("   forwards: {forwarded} rules");
     println!(
         "   http 0.0.0.0:{} | udp beacon :{}/{}s",
         prelude::PORT,
