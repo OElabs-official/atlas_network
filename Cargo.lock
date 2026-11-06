@@ -175,6 +175,7 @@ dependencies = [
  "serde_yaml",
  "tokio",
  "tokio-openssl",
+ "toktok-rs",
  "uuid",
 ]
 
@@ -2905,6 +2906,12 @@ dependencies = [
  "pin-project-lite",
  "tokio",
 ]
+
+[[package]]
+name = "toktok-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3f9768f545b7f3f60e6164daebd8c907c2aa947d0be9197a39685b86ddc793"
 
 [[package]]
 name = "tower"
