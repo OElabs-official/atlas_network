@@ -10,6 +10,8 @@ mod api;
 // 反代面：注册表/服务层已接线；纯缝（状态形/测试注入器）尚无生产调用方。
 #[expect(dead_code, reason = "T1/T3 测试缝：RuleState 形与注入器由测试消费，生产侧走 api/proxy 实路径")]
 mod http_proxy;
+#[expect(dead_code, reason = "T3/T4 接线缝：中继/控制面消费生产侧，当前由本模块测试消费")]
+mod openai_proxy;
 mod operator;
 mod port_forwards;
 mod prelude;
