@@ -91,6 +91,15 @@ pub fn mask_apikey(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// apikey 含 HTTP 头值非法字符判据：任一字节 `b < 32 && b != b'\t'` 或 `b == 127`。
+/// 与 http-1.5.0 `HeaderValue::from_shared` 的 `is_valid`（value.rs:563-565
+/// `b >= 32 && b != 127 || b == b'\t'`）精确互补：只拒其必拒字节，≥0x80（UTF-8
+/// 多字节 / obs-text）放行——宁可宽不可过严。F2 V-1：封死 relay 热路径
+/// `Bearer {apikey}` 头构造 panic 的入口。
+fn apikey_illegal(key: &str) -> bool {
+    key.chars().any(|c| (c < ' ' && c != '\t') || c == '\u{7f}')
+}
+
 /// endpoint url 校验：必须 `http://` 或 `https://` 前缀。
 fn check_url(url: &str) -> Result<(), String> {
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -121,7 +130,8 @@ impl OpenaiStore {
 
     /// 从指定路径读 openai.json。缺失/损坏 → warn + 空表，绝不改写原文件；
     /// `next_id = max(文件 next_id, 最大 endpoint id + 1, 1)`；
-    /// routes 中引用不存在端点的条目逐条 skip + warn（其余条目保留）。
+    /// apikey 含头值非法字符的端点逐条 skip + warn（[`apikey_illegal]，F2 V-1）；
+    /// routes 中引用不存在端点（含被跳端点）的条目逐条 skip + warn（其余条目保留）。
     pub fn load_from(path: PathBuf) -> Self {
         let mut st = Self::new_with_path(path.clone());
         let text = match fs::read_to_string(&path) {
@@ -149,7 +159,20 @@ impl OpenaiStore {
             }
         }
         st.next_id = doc.next_id.max(max_id.saturating_add(1)).max(1);
-        st.endpoints = doc.endpoints;
+        // 手编文件纵深（F2 V-1 第二入口）：apikey 违头值字符集的端点逐条 warn+skip，
+        // 其余照常装载、文件永不因校验改写/删除（T1 保真决议）。next_id 已按全量
+        // 文件端点计过 max，坏条目 id 同样不回收。指向被跳端点的路由由下方既有
+        // 路由引用体检按孤悬清除——**此顺序（先筛端点、后检路由）必须保持**。
+        for e in doc.endpoints {
+            if apikey_illegal(&e.apikey) {
+                log::warn!(
+                    "openai 配置端点 {} apikey 含非法控制字符（HTTP 头值不允许），已跳过该条",
+                    e.id
+                );
+                continue;
+            }
+            st.endpoints.push(e);
+        }
         for (name, target) in doc.routes {
             if st.endpoints.iter().any(|e| e.id == target.endpoint) {
                 st.routes.insert(name, target);
@@ -179,6 +202,10 @@ impl OpenaiStore {
         check_url(url)?;
         if apikey.trim().is_empty() {
             return Err("端点 apikey 不能为空".to_string());
+        }
+        // 文案含「非法」不含「不存在」→ 控制面 oai_err 恒落 400（F2 V-1 拒存）。
+        if apikey_illegal(apikey) {
+            return Err("端点 apikey 含非法控制字符（HTTP 头值不允许）".to_string());
         }
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
@@ -439,6 +466,77 @@ mod tests {
         assert_eq!(ok.id, 1);
         assert_eq!(ok.apikey, "sk-abc…7890", "add 回显恒脱敏");
         assert_eq!(fs::read_to_string(&path).unwrap().matches(r#""id":1"#).count(), 1);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn endpoint_add拒含控制符apikey_错误中文且走400分流() {
+        // F2 V-1 用例①：含 LF 及全体 HTTP 头值必拒字节 → Err；文案含「非法」不含
+        // 「不存在」（api.rs oai_err 按此分流，本错误须落 400 而非 404）。
+        let path = selftest_path("add_ctrl");
+        fs::remove_file(&path).ok();
+        let mut st = OpenaiStore::load_from(path.clone());
+        for bad in ["a\nb", "a\rb", "a\u{0}b", "a\u{1}b", "a\u{1f}b", "a\u{7f}b"] {
+            match st.endpoint_add("http://x/", bad, vec![]) {
+                Err(e) => {
+                    assert!(e.contains("非法"), "文案须含「非法」: {bad:?} → {e}");
+                    assert!(!e.contains("不存在"), "不得触发 404 分流: {e}");
+                    assert!(
+                        e.chars().any(|c| (0x4e00..=0x9fff).contains(&(c as u32))),
+                        "文案须中文: {e}"
+                    );
+                }
+                Ok(v) => panic!("含控制符 apikey 须拒: {bad:?} → {v:?}"),
+            }
+        }
+        assert!(st.view().endpoints.is_empty(), "拒存不动表");
+        assert!(!path.exists(), "拒存不落盘不建文件");
+        // 判据方向核验（宁可宽不过严）：\t 头值合法、≥0x80 UTF-8 放行。
+        st.endpoint_add("http://x/", "sk-a\tb", vec![])
+            .expect("TAB 为合法头值字节，放行");
+        st.endpoint_add("http://x/", "sk-中文密钥-key", vec![])
+            .expect("≥0x80 UTF-8 放行");
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn endpoint_add拒尾行粘贴形key_尾换行即毒() {
+        // F2 V-1 用例②：操作员粘贴含尾行键 "sk-x\n"（非空、trim 只用于判空）同样拒。
+        let path = selftest_path("add_trailing_nl");
+        fs::remove_file(&path).ok();
+        let mut st = OpenaiStore::load_from(path.clone());
+        match st.endpoint_add("http://x/", "sk-x\n", vec![]) {
+            Err(e) => assert!(e.contains("apikey") && e.contains("非法"), "{e}"),
+            Ok(v) => panic!("尾行粘贴形须拒: {v:?}"),
+        }
+        st.endpoint_add("http://x/", "sk-x", vec![])
+            .expect("同键去尾换行即合法");
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn load_from坏apikey端点skip_孤悬路由随体检清除_文件保真() {
+        // F2 V-1 用例③（第二入口：手编 openai.json）：坏端点 warn+skip、好端点照常
+        // 装载；指向被跳端点的路由由既有路由引用体检按孤悬清除（先筛端点、后检路由
+        // 的顺序即本用例所证）；文件永不因校验改写。
+        let path = selftest_path("load_bad_key");
+        let raw = r#"{"next_id":3,"endpoints":[{"id":1,"url":"http://a/","apikey":"kkkkkkkkkk"},{"id":2,"url":"http://b/","apikey":"sk\u0001bad"}],"routes":{"good":{"endpoint":1,"model":"m"},"orphan":{"endpoint":2,"model":"m"}}}"#;
+        fs::write(&path, raw).expect("写入手 craft（id2 apikey 含 SOH 控制符）");
+        let mut st = OpenaiStore::load_from(path.clone());
+        let v = st.view();
+        assert_eq!(v.endpoints.len(), 1, "坏端点 skip、好端点在表");
+        assert_eq!(v.endpoints[0].id, 1);
+        assert_eq!(v.routes.len(), 1, "指向被跳端点的路由须被引用体检清除");
+        assert!(v.routes.contains_key("good") && !v.routes.contains_key("orphan"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            raw,
+            "load 校验 skip 不改写原文件（T1 保真决议）"
+        );
+        let e = st
+            .endpoint_add("http://c/", "kk", vec![])
+            .expect("skip 后 CRUD 正常");
+        assert_eq!(e.id, 3, "next_id 按全量文件端点计 max，坏条目 id 不回收");
         fs::remove_file(&path).ok();
     }
 

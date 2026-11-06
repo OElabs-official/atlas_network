@@ -70,7 +70,8 @@ fn usage_from_obj(obj: &serde_json::Map<String, Value>) -> Option<UsageExtract> 
         return None;
     }
     let prompt = prompt.unwrap_or(0);
-    let total = total.unwrap_or(prompt + completion.unwrap_or(0));
+    // 上游可报 0..=u64::MAX 巨值（F2 OBS-1）：缺 total 时补算走饱和，不 panic 不回绕。
+    let total = total.unwrap_or_else(|| prompt.saturating_add(completion.unwrap_or(0)));
     Some(UsageExtract { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total })
 }
 
@@ -226,7 +227,7 @@ pub fn resolve(
     UsageRecord {
         prompt_tokens,
         completion_tokens: Some(completion_tokens),
-        total_tokens: prompt_tokens + completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
         in_bytes,
         out_bytes,
         estimated,
@@ -705,6 +706,21 @@ mod tests {
             None,
             "顶层无 usage 字段即 None"
         );
+    }
+
+    #[test]
+    fn 巨大usage_缺total补算饱和不panic() {
+        // F2 OBS-1：上游可报 0..=u64::MAX 巨值，缺 total_tokens 时补算不得溢出
+        // （debug 断言 panic / release 回绕）→ saturating_add 封顶 u64::MAX。
+        let body = br#"{"usage":{"prompt_tokens":18446744073709551615,"completion_tokens":5}}"#;
+        let u = extract_usage(body).expect("u64::MAX 整数值可提取");
+        assert_eq!(u.prompt_tokens, u64::MAX);
+        assert_eq!(u.completion_tokens, Some(5));
+        assert_eq!(u.total_tokens, u64::MAX, "MAX+5 须饱和而非回绕/panic");
+        // f64 上界（num() 收 0..=1.8e19）双侧同验。
+        let body2 = br#"{"usage":{"prompt_tokens":1.8e19,"completion_tokens":1.8e19}}"#;
+        let u2 = extract_usage(body2).expect("f64 巨值可提取");
+        assert_eq!(u2.total_tokens, u64::MAX, "f64 双巨值补算须饱和");
     }
 
     #[test]

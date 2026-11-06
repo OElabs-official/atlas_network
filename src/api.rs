@@ -990,4 +990,30 @@ mod tests {
         handle.stop(true).await;
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[ntex::test]
+    async fn openai_控制面apikey含换行拒存400中文壳() {
+        // F2 V-1 控制面闭环：JSON 转义 \n 解出真实 LF（0x0A，HTTP 头值必拒字节）→
+        // store 拒存 → oai_err 分流落 400（文案含「非法」不含「不存在」）非 404。
+        let (_st, dir, handle) = serve_oai("oai_ctrl_char", 18776, true).await;
+        const P: u16 = 18776;
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(r#"{"url":"http://x/","apikey":"a\nb"}"#),
+        );
+        assert_eq!(code, 400, "含 LF 的 apikey 须 400（不得走 404 分流）: {body}");
+        assert!(body.contains("非法") && body.contains("apikey"), "中文壳点名 apikey: {body}");
+        assert!(
+            body.contains(r#""error""#) && body.contains(r#""type""#) && body.contains(r#""code""#),
+            "OpenAI 壳形: {body}"
+        );
+        assert!(!body.contains("不存在"), "本错误不得落 404 分流: {body}");
+        let (code, body) = http(P, "GET", "/openai", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""endpoints":[]"#), "拒存后表仍空: {body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

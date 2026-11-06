@@ -14,7 +14,9 @@
 //! - ④ 共享 [`Client`]（OnceLock 一次构建；openssl feature 下 builder 自带默认 openssl
 //!   TLS connector，https 上游免补依赖）；头阶段 `tokio::time::timeout` 默认 30s，
 //!   窗口经 [`set_header_timeout`] 注入（镜像 proxy.rs `with_timeout` 先例）；
-//! - ⑤ 超时→504 壳、连接失败→502 壳（type=upstream_error，message 中文）；
+//! - ⑤ 超时→504 壳、连接失败→502 壳（type=upstream_error，message 中文）；配置凭证
+//!   含头值非法字符→500 壳（type=api_error，code=invalid_credential；F2 V-1 纵深，
+//!   热路径无 panic 断言依赖）；
 //!   **上游任意 4xx/5xx 原样透传状态+体**（不包裹）；
 //! - ⑥ 响应 hop-strip 集沿用 proxy.rs:31-36；`content-type` 含 text/event-stream →
 //!   [`TeeParser`] 包装 payload → `streaming()`，上游缺 Cache-Control/X-Accel-Buffering
@@ -320,11 +322,19 @@ async fn relay(
     if let Ok(hv) = HeaderValue::try_from(authority.as_str()) {
         rb.headers_mut().insert(HOST, hv);
     }
-    rb.headers_mut().insert(
-        AUTHORIZATION,
-        HeaderValue::from_shared(Bytes::from(format!("Bearer {}", route.apikey)))
-            .expect("apikey 源自 JSON 配置，恒为合法头值"),
-    );
+    // apikey 头值纵深（F2 V-1）：store 校验（endpoint_add）+ load_from skip 已拒非法
+    // 字符，此处 match 兜住任意配置来路（含手编文件的窄窗）→ 中文 500 壳，热路径零 panic。
+    match HeaderValue::from_shared(Bytes::from(format!("Bearer {}", route.apikey))) {
+        Ok(hv) => rb.headers_mut().insert(AUTHORIZATION, hv),
+        Err(_) => {
+            return shell(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "端点凭证含非法字符（500）".into(),
+                "api_error",
+                "invalid_credential",
+            );
+        }
+    }
     // ④' 头阶段超时窗 + ⑤ 错误映射
     let sent = tokio::time::timeout(header_timeout(), rb.send_body(Bytes::from(upstream_body.into_bytes()))).await;
     let res = match sent {
