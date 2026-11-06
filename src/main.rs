@@ -127,6 +127,20 @@ async fn main() -> std::io::Result<()> {
     }
     let listeners = spawner.as_ref().map_or(0, |sp| sp.serving().len());
 
+    // ── openai 中继面装配（Proxies restore 后、AppState 构造前）：load_default 对
+    // 缺失/损坏内部 warn 留空表、永不致命；Option 保留降级语义（控制面回空形）。──
+    let openai = Some(Arc::new(RwLock::new(
+        openai_proxy::OpenaiStore::load_default(),
+    )));
+    let openai_banner = match &openai {
+        Some(store) => {
+            let v = store.read().await.view();
+            format!("{} endpoints / {} routes", v.endpoints.len(), v.routes.len())
+        }
+        None => "配置不可用（降级）".to_string(),
+    };
+    let openai_metrics = Arc::new(openai_proxy::metrics::Metrics::default());
+
     let state = Arc::new(prelude::AppState {
         identity: identity.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
@@ -134,9 +148,8 @@ async fn main() -> std::io::Result<()> {
         proxies: Some(Arc::new(tokio::sync::Mutex::new(px))),
         domains,
         proxy_spawner: spawner,
-        // T3 占位（T4 实装）：None = /v1 面 503 中文壳降级；计量域先行装配。
-        openai: None,
-        openai_metrics: Arc::new(openai_proxy::metrics::Metrics::default()),
+        openai,
+        openai_metrics,
     });
 
     println!("=======================================");
@@ -144,6 +157,7 @@ async fn main() -> std::io::Result<()> {
     println!("   identity: {}", identity.identity);
     println!("   forwards: {forwarded} rules");
     println!("   proxies: {listeners} listeners");
+    println!("   openai: {openai_banner}");
     println!("   提示: 反代监听推荐 8443 等高端口；终端/浏览器需导入并信任 certs/ca.crt");
     println!(
         "   http 0.0.0.0:{} | udp beacon :{}/{}s",

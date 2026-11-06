@@ -145,7 +145,219 @@ pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
     // catch-all 必须最后注册。T4 的 GET /v1/models 与控制面路由插在两条注册之间
     //（精确路径必须在 catch-all `/v1/{_tail:.*}` 之上，防吞）。
     crate::openai_proxy::relay::config_relay_routes(cfg);
+    // ── openai 控制面六端点 + GET /v1/models（T4）：全部精确路径，必须注册在
+    // catch-all `/v1/{_tail}*` 之上（ntex 同特异度按注册顺序裁决，防吞）。──
+    cfg.route("/openai", web::get().to_with_state(openai_view));
+    cfg.route("/openai/endpoint/add", web::post().to_with_state(openai_endpoint_add));
+    cfg.route(
+        "/openai/endpoint/remove",
+        web::post().to_with_state(openai_endpoint_remove),
+    );
+    cfg.route("/openai/route/add", web::post().to_with_state(openai_route_add));
+    cfg.route("/openai/route/remove", web::post().to_with_state(openai_route_remove));
+    cfg.route("/openai/metrics", web::get().to_with_state(openai_metrics));
+    cfg.route("/v1/models", web::get().to_with_state(openai_models));
     crate::openai_proxy::relay::config_unknown_tail(cfg);
+}
+
+// ───────────────────────────── openai 控制面（T4）─────────────────────────────
+
+/// POST /openai/endpoint/add 请求体（modelnames 缺省空数组）。
+#[derive(Deserialize)]
+struct OaiEndpointAddReq {
+    url: String,
+    apikey: String,
+    #[serde(default)]
+    modelnames: Vec<String>,
+}
+
+/// POST /openai/endpoint/remove 请求体
+#[derive(Deserialize)]
+struct OaiEndpointRemoveReq {
+    id: u32,
+}
+
+/// POST /openai/route/add 请求体
+#[derive(Deserialize)]
+struct OaiRouteAddReq {
+    name: String,
+    endpoint: u32,
+    model: String,
+}
+
+/// POST /openai/route/remove 请求体
+#[derive(Deserialize)]
+struct OaiRouteRemoveReq {
+    name: String,
+}
+
+/// OpenAI 形错误壳（与 relay.rs 私有 `shell` 同款自建小助手，控制面专用）。
+fn oai_shell(
+    status: ntex::http::StatusCode,
+    message: String,
+    kind: &str,
+    code: &str,
+) -> web::HttpResponse {
+    web::HttpResponse::builder(status).json(&serde_json::json!({
+        "error": { "message": message, "type": kind, "code": code }
+    }))
+}
+
+/// store 中文错误 → 壳映射：文案含「不存在」→ 404，其余（校验/引用类）→ 400。
+fn oai_err(msg: String) -> web::HttpResponse {
+    if msg.contains("不存在") {
+        oai_shell(
+            ntex::http::StatusCode::NOT_FOUND,
+            msg,
+            "invalid_request_error",
+            "not_found",
+        )
+    } else {
+        oai_shell(
+            ntex::http::StatusCode::BAD_REQUEST,
+            msg,
+            "invalid_request_error",
+            "invalid_request",
+        )
+    }
+}
+
+/// 脱敏配置视图 200；openai=None 降级态回同形空视图（镜像 proxies let-else 先例）。
+async fn openai_view_json(state: &AppState) -> web::HttpResponse {
+    let Some(store) = &state.openai else {
+        return web::HttpResponse::Ok()
+            .json(&serde_json::json!({ "endpoints": [], "routes": {} }));
+    };
+    // 快照-克隆-放锁：view() 在锁内克隆即弃 guard，响应序列化锁外。
+    let view = { store.read().await.view() };
+    web::HttpResponse::Ok().json(&view)
+}
+
+/// GET /openai — 脱敏配置视图（apikey 恒掩码，全 key 永不出面）。
+async fn openai_view(state: &AppState, _request_state: ()) -> web::HttpResponse {
+    openai_view_json(state).await
+}
+
+/// POST /openai/endpoint/add — 成功 200 脱敏快照；校验失败 400 中文壳；
+/// 配置面降级 503 中文壳（同 relay 降级语义）。
+async fn openai_endpoint_add(
+    state: &AppState,
+    _request_state: (),
+    body: web::types::Json<OaiEndpointAddReq>,
+) -> web::HttpResponse {
+    let Some(store) = &state.openai else {
+        return oai_shell(
+            ntex::http::StatusCode::SERVICE_UNAVAILABLE,
+            "AI 代理面不可用（503）".into(),
+            "api_error",
+            "proxy_unavailable",
+        );
+    };
+    let result = {
+        store
+            .write()
+            .await
+            .endpoint_add(&body.url, &body.apikey, body.modelnames.clone())
+    };
+    match result {
+        Ok(_) => openai_view_json(state).await,
+        Err(msg) => oai_err(msg),
+    }
+}
+
+/// POST /openai/endpoint/remove — 成功 200 脱敏快照；被引用 400（含路由名）、
+/// 不存在 404，均中文壳。
+async fn openai_endpoint_remove(
+    state: &AppState,
+    _request_state: (),
+    body: web::types::Json<OaiEndpointRemoveReq>,
+) -> web::HttpResponse {
+    let Some(store) = &state.openai else {
+        return oai_shell(
+            ntex::http::StatusCode::SERVICE_UNAVAILABLE,
+            "AI 代理面不可用（503）".into(),
+            "api_error",
+            "proxy_unavailable",
+        );
+    };
+    let result = { store.write().await.endpoint_remove(body.id) };
+    match result {
+        Ok(_) => openai_view_json(state).await,
+        Err(msg) => oai_err(msg),
+    }
+}
+
+/// POST /openai/route/add — 成功 200 脱敏快照；重名/空模型 400、未知端点 404，中文壳。
+async fn openai_route_add(
+    state: &AppState,
+    _request_state: (),
+    body: web::types::Json<OaiRouteAddReq>,
+) -> web::HttpResponse {
+    let Some(store) = &state.openai else {
+        return oai_shell(
+            ntex::http::StatusCode::SERVICE_UNAVAILABLE,
+            "AI 代理面不可用（503）".into(),
+            "api_error",
+            "proxy_unavailable",
+        );
+    };
+    let result = {
+        store
+            .write()
+            .await
+            .route_add(&body.name, body.endpoint, &body.model)
+    };
+    match result {
+        Ok(_) => openai_view_json(state).await,
+        Err(msg) => oai_err(msg),
+    }
+}
+
+/// POST /openai/route/remove — 成功 200 脱敏快照；不存在 404 中文壳。
+async fn openai_route_remove(
+    state: &AppState,
+    _request_state: (),
+    body: web::types::Json<OaiRouteRemoveReq>,
+) -> web::HttpResponse {
+    let Some(store) = &state.openai else {
+        return oai_shell(
+            ntex::http::StatusCode::SERVICE_UNAVAILABLE,
+            "AI 代理面不可用（503）".into(),
+            "api_error",
+            "proxy_unavailable",
+        );
+    };
+    if !{ store.write().await.route_remove(&body.name) } {
+        return oai_err(format!("路由 {} 不存在", body.name));
+    }
+    openai_view_json(state).await
+}
+
+/// GET /openai/metrics — `Metrics::snapshot()` 原样 JSON（{totals, window, slots}）；
+/// 计量域恒在（Arc 装配），配置 None 也 200。
+async fn openai_metrics(state: &AppState, _request_state: ()) -> web::HttpResponse {
+    web::HttpResponse::Ok().json(&state.openai_metrics.snapshot())
+}
+
+/// GET /v1/models — routes 键合成 OpenAI models 列表（不转发上游）；
+/// 空表/降级 = 空 data 200。注册位必须在 catch-all 之上（防吞）。
+async fn openai_models(state: &AppState, _request_state: ()) -> web::HttpResponse {
+    let names: Vec<String> = match &state.openai {
+        Some(store) => store.read().await.view().routes.into_keys().collect(),
+        None => Vec::new(),
+    };
+    let data: Vec<serde_json::Value> = names
+        .into_iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "atlas_network",
+            })
+        })
+        .collect();
+    web::HttpResponse::Ok().json(&serde_json::json!({ "object": "list", "data": data }))
 }
 
 // ────────────────────────────── T4 反代六端点 ──────────────────────────────
@@ -337,10 +549,12 @@ mod tests {
             .join("fixtures")
     }
 
-    /// 真服务面装配：裸 HTTP 环回，锁/路由/跨表预检全部走生产路径。
-    async fn serve(
+    /// 真服务面装配（openai 字段参数化）：裸 HTTP 环回，锁/路由/跨表预检全部走生产路径。
+    /// `with_openai` = true 注入 Some(store)（绑定 selftest 目录下 openai.json）。
+    async fn serve_oai(
         tag: &str,
         port: u16,
+        with_openai: bool,
     ) -> (prelude::AppState, PathBuf, ntex::server::Server) {
         let dir = tmp(tag);
         let px = Proxies::new_with_path(dir.join("proxy.json"));
@@ -353,6 +567,11 @@ mod tests {
             dir.join("ssldomain.json"),
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/selfsign.sh"),
         );
+        let openai = with_openai.then(|| {
+            std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::openai_proxy::OpenaiStore::new_with_path(dir.join("openai.json")),
+            ))
+        });
         let st = prelude::AppState {
             identity: prelude::Identity { identity: "t4-test".to_string() },
             peers: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -362,7 +581,7 @@ mod tests {
             proxies: Some(std::sync::Arc::new(tokio::sync::Mutex::new(px))),
             domains: std::sync::Arc::new(domains),
             proxy_spawner: Some(spawner),
-            openai: None,
+            openai,
             openai_metrics: std::sync::Arc::new(crate::openai_proxy::metrics::Metrics::default()),
         };
         let svc = st.clone();
@@ -386,6 +605,11 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         (st, dir, handle)
+    }
+
+    /// 既有测试入口：openai 降级态（None = 控制面空形 200）。
+    async fn serve(tag: &str, port: u16) -> (prelude::AppState, PathBuf, ntex::server::Server) {
+        serve_oai(tag, port, false).await
     }
 
     fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
@@ -553,6 +777,216 @@ mod tests {
         let (code, body) = http(P, "POST", "/proxy/domain/remove", Some(r#"{"domain":"nas.lan"}"#));
         assert_eq!(code, 404, "{body}");
         assert!(body.contains("不存在"), "{body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ─────────────────────────── openai 控制面（T4）───────────────────────────
+
+    /// 23 字符哨兵 key：掩码形 `sk-abc…7890`，明文与掩码前缀同源便于「不含明文」断言。
+    const OAI_KEY: &str = "sk-abcdefghij1234567890";
+
+    #[ntex::test]
+    async fn openai_空表三面皆200空形() {
+        let (_st, dir, handle) = serve_oai("oai_empty", 18770, true).await;
+        const P: u16 = 18770;
+        let (code, body) = http(P, "GET", "/openai", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains(r#""endpoints":[]"#) && body.contains(r#""routes":{}"#),
+            "空表视图: {body}"
+        );
+        let (code, body) = http(P, "GET", "/openai/metrics", None);
+        assert_eq!(code, 200, "空配置 metrics 也 200: {body}");
+        for k in ["\"totals\"", "\"window\"", "\"slots\"", "\"estimated_count\""] {
+            assert!(body.contains(k), "metrics 快照须含 {k}: {body}");
+        }
+        let (code, body) = http(P, "GET", "/v1/models", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains(r#""object":"list""#) && body.contains(r#""data":[]"#),
+            "空表 models 空数组: {body}"
+        );
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn openai_端点新增回显掩码不含明文() {
+        let (_st, dir, handle) = serve_oai("oai_add", 18771, true).await;
+        const P: u16 = 18771;
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(&format!(
+                r#"{{"url":"https://api.example.com/v1","apikey":"{OAI_KEY}","modelnames":["a"]}}"#
+            )),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("sk-abc…7890"), "回显须含掩码: {body}");
+        assert!(body.contains('…'), "掩码须含「…」: {body}");
+        assert!(!body.contains(OAI_KEY), "明文 key 永不出 POST 回显: {body}");
+        assert!(body.contains(r#""modelnames":["a"]"#), "{body}");
+        let (code, body) = http(P, "GET", "/openai", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("sk-abc…7890") && !body.contains(OAI_KEY),
+            "GET 面同样恒脱敏: {body}"
+        );
+        // 存储侧保留全 key（脱敏只属 HTTP 面）。
+        let raw = std::fs::read_to_string(dir.join("openai.json")).expect("add 即落盘");
+        assert!(raw.contains(OAI_KEY), "openai.json 存全 key: {raw}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn openai_端点被引用拒删含路由名与引用清理后往返() {
+        let (_st, dir, handle) = serve_oai("oai_ref", 18772, true).await;
+        const P: u16 = 18772;
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(&format!(r#"{{"url":"https://api.x/v1","apikey":"{OAI_KEY}"}}"#)),
+        );
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"name":"gpt-pro","endpoint":1,"model":"real-a"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""gpt-pro""#), "route/add 回快照: {body}");
+        let (code, body) = http(P, "POST", "/openai/endpoint/remove", Some(r#"{"id":1}"#));
+        assert_eq!(code, 400, "被引用端点拒删 400: {body}");
+        assert!(
+            body.contains("gpt-pro") && body.contains("引用"),
+            "中文壳须含引用路由名: {body}"
+        );
+        let (code, body) = http(P, "POST", "/openai/route/remove", Some(r#"{"name":"gpt-pro"}"#));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""routes":{}"#), "移除后快照 routes 空: {body}");
+        let (code, body) = http(P, "POST", "/openai/endpoint/remove", Some(r#"{"id":1}"#));
+        assert_eq!(code, 200, "清引用后可删: {body}");
+        let (code, body) = http(P, "POST", "/openai/endpoint/remove", Some(r#"{"id":1}"#));
+        assert_eq!(code, 404, "重复删除 404: {body}");
+        assert!(
+            body.contains("不存在")
+                && body.contains(r#""error""#)
+                && body.contains(r#""type""#)
+                && body.contains(r#""code""#),
+            "OpenAI 壳形中文: {body}"
+        );
+        let (code, body) = http(P, "POST", "/openai/route/remove", Some(r#"{"name":"nope"}"#));
+        assert_eq!(code, 404, "{body}");
+        assert!(body.contains("nope"), "404 壳含路由名: {body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn openai_路由重名与未知端点与空模型各拒一式() {
+        let (_st, dir, handle) = serve_oai("oai_route", 18773, true).await;
+        const P: u16 = 18773;
+        http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(r#"{"url":"https://api.x/v1","apikey":"kkkkkkkkkk"}"#),
+        );
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"name":"dup","endpoint":1,"model":"m"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"name":"dup","endpoint":1,"model":"m2"}"#),
+        );
+        assert_eq!(code, 400, "重名 400: {body}");
+        assert!(body.contains("dup") && body.contains("已存在"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"name":"x","endpoint":99,"model":"m"}"#),
+        );
+        assert_eq!(code, 404, "未知端点 404: {body}");
+        assert!(body.contains("端点 99 不存在"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"name":"y","endpoint":1,"model":"  "}"#),
+        );
+        assert_eq!(code, 400, "空模型 400: {body}");
+        assert!(body.contains("模型"), "{body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn openai_v1models全量表不被catch_all吞() {
+        // 注册次序守卫直接证明：catch-all 在表（全量 config_router）下，
+        // GET /v1/models 仍命中精确路由得 200 合成 JSON，而非 404 壳。
+        let (_st, dir, handle) = serve_oai("oai_models", 18774, true).await;
+        const P: u16 = 18774;
+        http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(r#"{"url":"https://api.x/v1","apikey":"kkkkkkkkkk"}"#),
+        );
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"name":"gpt-5o","endpoint":1,"model":"real"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = http(P, "GET", "/v1/models", None);
+        assert_eq!(code, 200, "/v1/models 被 catch-all 吞则 404: {body}");
+        assert!(
+            body.contains(r#""id":"gpt-5o""#) && body.contains(r#""owned_by":"atlas_network""#),
+            "合成须含路由名: {body}"
+        );
+        assert!(!body.contains("未知路径"), "须为合成 JSON 非 catch-all 壳: {body}");
+        // catch-all 恒末位仍在服务：深路径未命中同落 404 壳。
+        let (code, body) = http(P, "POST", "/v1/foo/bar", Some("{}"));
+        assert_eq!(code, 404, "{body}");
+        assert!(body.contains("未知路径"), "{body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn openai_降级态三面200空形写面503() {
+        let (_st, dir, handle) = serve("oai_none", 18775).await; // openai = None
+        const P: u16 = 18775;
+        let (code, body) = http(P, "GET", "/openai", None);
+        assert_eq!(code, 200, "降级视图也 200: {body}");
+        assert!(body.contains(r#""endpoints":[]"#), "{body}");
+        let (code, body) = http(P, "GET", "/openai/metrics", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""reqs":0"#), "空指标: {body}");
+        let (code, body) = http(P, "GET", "/v1/models", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""data":[]"#), "降级 models 空数组: {body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(r#"{"url":"http://a/","apikey":"k"}"#),
+        );
+        assert_eq!(code, 503, "写面降级 503: {body}");
+        assert!(body.contains("AI 代理面不可用"), "{body}");
         handle.stop(true).await;
         std::fs::remove_dir_all(&dir).ok();
     }
