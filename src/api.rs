@@ -141,6 +141,11 @@ pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
     cfg.route("/proxy/domains", web::get().to_with_state(domain_list));
     cfg.route("/proxy/domain/add", web::post().to_with_state(domain_add));
     cfg.route("/proxy/domain/remove", web::post().to_with_state(domain_remove));
+    // ── openai /v1 中继面（T3）：平铺追加；ntex 按注册顺序匹配（无静态优先），
+    // catch-all 必须最后注册。T4 的 GET /v1/models 与控制面路由插在两条注册之间
+    //（精确路径必须在 catch-all `/v1/{_tail:.*}` 之上，防吞）。
+    crate::openai_proxy::relay::config_relay_routes(cfg);
+    crate::openai_proxy::relay::config_unknown_tail(cfg);
 }
 
 // ────────────────────────────── T4 反代六端点 ──────────────────────────────
@@ -357,6 +362,8 @@ mod tests {
             proxies: Some(std::sync::Arc::new(tokio::sync::Mutex::new(px))),
             domains: std::sync::Arc::new(domains),
             proxy_spawner: Some(spawner),
+            openai: None,
+            openai_metrics: std::sync::Arc::new(crate::openai_proxy::metrics::Metrics::default()),
         };
         let svc = st.clone();
         let handle = web::HttpServer::new(async move |_| {

@@ -134,6 +134,9 @@ async fn main() -> std::io::Result<()> {
         proxies: Some(Arc::new(tokio::sync::Mutex::new(px))),
         domains,
         proxy_spawner: spawner,
+        // T3 占位（T4 实装）：None = /v1 面 503 中文壳降级；计量域先行装配。
+        openai: None,
+        openai_metrics: Arc::new(openai_proxy::metrics::Metrics::default()),
     });
 
     println!("=======================================");

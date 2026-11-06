@@ -47,6 +47,11 @@ pub struct AppState {
     pub domains: Arc<crate::http_proxy::domain::DomainStore>,
     /// 反代监听属主（serving 派生 + remove 的 graceful 停）；证书面不可用时为 None。
     pub proxy_spawner: Option<Arc<crate::http_proxy::proxy::TlsSpawner>>,
+    /// openai 中继配置（读径 = RwLock 快照-克隆-放锁，锁内零 I/O）；
+    /// None = /v1 面降级（503 中文壳），空表 = 正常 miss 路径。T3 占位、T4 实装装配。
+    pub openai: Option<Arc<tokio::sync::RwLock<crate::openai_proxy::OpenaiStore>>>,
+    /// openai 计量（relay 落账 + T4 GET /openai/metrics 面）；重启清零。
+    pub openai_metrics: Arc<crate::openai_proxy::metrics::Metrics>,
 }
 
 impl Identity {
