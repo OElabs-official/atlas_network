@@ -1060,16 +1060,17 @@ mod tests {
         };
         s.write_all(req.as_bytes()).expect("发送");
         // 增量读至 EOF 或 2s 静默（ntex 可能 keep-alive 挂连接）
-        let mut raw = String::new();
+        let mut acc = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             match s.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => raw.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Ok(n) => acc.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(_) => break,
             }
         }
+        let raw = String::from_utf8_lossy(&acc).into_owned();
         let head = raw.split("\r\n\r\n").next().unwrap_or_default();
         let status: u16 = head
             .split_whitespace()
