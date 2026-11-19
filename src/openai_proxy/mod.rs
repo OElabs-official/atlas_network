@@ -3,7 +3,7 @@
 //! 钉死接口与语义见 `.omo/plans/openai-pool-upscale.md`（Must-have「存储 v2」条 +
 //! 决议账 `.omo/drafts/openai-pool-upscale.md`，执行指令 1/8 必守）。要点（语义即法律）：
 //! - 文件形（v2，破坏性变更，**不迁移**）：
-//!   `{"version":2,"endpoints":[{id,url,apikey,active_limit,failover_hops,failover|null,
+//!   `{"version":2,"endpoints":[{id,url,apikey,active_limit,failover_hops,failover:Target|null,
 //!   upscale:[[Target..]..]}],"routes":{名:{"targets":[Target,..]}}}`，
 //!   `Target={"endpoint":u32,"model":str}`。`modelnames` 与文件内 `next_id` 删除。
 //! - [`OpenaiStore::load_from`]：
@@ -58,8 +58,9 @@ pub struct EndpointRule {
     pub active_limit: u32,
     /// 容灾链跳数上限（合法域 1..=16，按单链独立计数）。
     pub failover_hops: u32,
-    /// 容灾指针（自指合法；悬空在装载时置 null）。
-    pub failover: Option<u32>,
+    /// 容灾指针（**自带 endpoint + model**，「容灾模型可递归容灾」；自指合法；
+    /// 悬空/空模型在装载时置 null）。
+    pub failover: Option<RouteTarget>,
     /// 升档组（组序 × 组内成员；执行层仅空闲成员受闸试发）。
     pub upscale: Vec<Vec<RouteTarget>>,
 }
@@ -92,7 +93,7 @@ struct RawEndpoint {
     #[serde(default = "default_failover_hops")]
     failover_hops: i64,
     #[serde(default)]
-    failover: Option<u32>,
+    failover: Option<RouteTarget>,
     #[serde(default)]
     upscale: Vec<Vec<RouteTarget>>,
 }
@@ -113,7 +114,7 @@ pub struct EndpointView {
     pub apikey: String,
     pub active_limit: u32,
     pub failover_hops: u32,
-    pub failover: Option<u32>,
+    pub failover: Option<RouteTarget>,
     pub upscale: Vec<Vec<RouteTarget>>,
 }
 
@@ -126,7 +127,7 @@ pub struct StoreView {
 
 /// [`EndpointPatch`]：`endpoint_update` 的补丁形。`None` = 不改；
 /// `upscale: Some(..)` 整组替换（`Some(vec![])` = 清空）；
-/// `failover: Some(Some(id))` 重指 / `Some(None)` 清除。
+/// `failover: Some(Some(ptr))` 重指（指针自带 endpoint+model）/ `Some(None)` 清除。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndpointPatch {
     #[serde(default)]
@@ -136,7 +137,7 @@ pub struct EndpointPatch {
     #[serde(default)]
     pub upscale: Option<Vec<Vec<RouteTarget>>>,
     #[serde(default)]
-    pub failover: Option<Option<u32>>,
+    pub failover: Option<Option<RouteTarget>>,
 }
 
 /// 解析后的路由目标：端点全凭证 + 上游真实模型名（中继锁外使用的克隆体成员）。
@@ -340,15 +341,29 @@ impl OpenaiStore {
                 });
             }
         }
-        // 容灾指针悬空 → 置 null（自指合法保留）。
+        // 容灾指针悬空/空模型 → 置 null（自指合法保留）。
         for e in &mut st.endpoints {
-            if let Some(fid) = e.failover
-                && !ids.contains(&fid)
-            {
-                log::warn!(
-                    "openai 配置端点 {} 容灾指针引用不存在端点 {fid}，已置 null，条目保留",
-                    e.id
-                );
+            let dangling = match &e.failover {
+                Some(ptr) => {
+                    if !ids.contains(&ptr.endpoint) {
+                        log::warn!(
+                            "openai 配置端点 {} 容灾指针引用不存在端点 {}，已置 null，条目保留",
+                            e.id, ptr.endpoint
+                        );
+                        true
+                    } else if check_model(&ptr.model).is_err() {
+                        log::warn!(
+                            "openai 配置端点 {} 容灾指针模型名为空，已置 null，条目保留",
+                            e.id
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            if dangling {
                 e.failover = None;
             }
         }
@@ -398,7 +413,7 @@ impl OpenaiStore {
             apikey: mask_apikey(&rule.apikey),
             active_limit: rule.active_limit,
             failover_hops: rule.failover_hops,
-            failover: rule.failover,
+            failover: rule.failover.clone(),
             upscale: rule.upscale.clone(),
         }
     }
@@ -438,7 +453,8 @@ impl OpenaiStore {
     /// - `failover_hops: Some(v)` 须 1..=16，越界 Err 含「非法」（400 分流）；
     /// - `upscale: Some(gs)` 整组替换（`Some(vec![])` 清空）；成员端点必须存在
     ///   （Err 含「端点 {id} 不存在」→ 404 分流）、model 非空；
-    /// - `failover: Some(Some(id))` 重指（自指合法；悬空 Err 404）/ `Some(None)` 清除。
+    /// - `failover: Some(Some(ptr))` 重指（指针自带 endpoint+model；自指合法；
+    ///   悬空 Err 404、空模型 Err 400）/ `Some(None)` 清除。
     /// 不存在 → Err「端点不存在」；成功 → 脱敏视图 + 落盘。
     pub fn endpoint_update(&mut self, id: u32, patch: &EndpointPatch) -> Result<EndpointView, String> {
         let Some(idx) = self.endpoints.iter().position(|e| e.id == id) else {
@@ -452,10 +468,11 @@ impl OpenaiStore {
         if let Some(groups) = &patch.upscale {
             check_upscale(groups, |eid| self.has_endpoint(eid))?;
         }
-        if let Some(Some(fid)) = patch.failover
-            && !self.has_endpoint(fid)
-        {
-            return Err(format!("端点 {fid} 不存在"));
+        if let Some(Some(ptr)) = &patch.failover {
+            if !self.has_endpoint(ptr.endpoint) {
+                return Err(format!("端点 {} 不存在", ptr.endpoint));
+            }
+            check_model(&ptr.model)?;
         }
         let rule = &mut self.endpoints[idx];
         if let Some(limit) = patch.active_limit {
@@ -467,7 +484,7 @@ impl OpenaiStore {
         if let Some(groups) = patch.upscale.clone() {
             rule.upscale = groups;
         }
-        if let Some(failover) = patch.failover {
+        if let Some(failover) = patch.failover.clone() {
             rule.failover = failover;
         }
         let view = Self::view_of(&self.endpoints[idx]);
@@ -498,7 +515,7 @@ impl OpenaiStore {
         let failover: Vec<String> = self
             .endpoints
             .iter()
-            .filter(|e| e.failover == Some(id))
+            .filter(|e| e.failover.as_ref().is_some_and(|f| f.endpoint == id))
             .map(|e| format!("容灾@端点{}", e.id))
             .collect();
         parts.extend(upscale);
@@ -596,7 +613,7 @@ impl OpenaiStore {
                     apikey: e.apikey.clone(),
                     active_limit: e.active_limit as i64,
                     failover_hops: e.failover_hops as i64,
-                    failover: e.failover,
+                    failover: e.failover.clone(),
                     upscale: e.upscale.clone(),
                 })
                 .collect(),
@@ -737,7 +754,7 @@ mod tests {
     #[test]
     fn v2往返字节稳态_落盘重载再落盘恒等() {
         let path = selftest_path("roundtrip");
-        let raw = r#"{"version":2,"endpoints":[{"id":2,"url":"http://a/","apikey":"kkkkkkkkkk","active_limit":5,"failover_hops":9,"failover":1,"upscale":[[{"endpoint":1,"model":"pro"}],[]]},{"id":1,"url":"https://b/","apikey":"llllllllll"}],"routes":{"z":{"targets":[{"endpoint":1,"model":"m1"},{"endpoint":2,"model":"m2"}]},"a":{"targets":[{"endpoint":2,"model":"x"}]}}}"#;
+        let raw = r#"{"version":2,"endpoints":[{"id":2,"url":"http://a/","apikey":"kkkkkkkkkk","active_limit":5,"failover_hops":9,"failover":{"endpoint":1,"model":"fb"},"upscale":[[{"endpoint":1,"model":"pro"}],[]]},{"id":1,"url":"https://b/","apikey":"llllllllll"}],"routes":{"z":{"targets":[{"endpoint":1,"model":"m1"},{"endpoint":2,"model":"m2"}]},"a":{"targets":[{"endpoint":2,"model":"x"}]}}}"#;
         fs::write(&path, raw).expect("写入手 craft（v2 全字段）");
         let st = OpenaiStore::load_from(path.clone());
         assert_eq!(st.view().endpoints.len(), 2);
@@ -811,13 +828,13 @@ mod tests {
     #[test]
     fn 悬空容灾指针置null_条目保留_自指容灾装载合法() {
         let path = selftest_path("dangling_failover");
-        let raw = r#"{"version":2,"endpoints":[{"id":1,"url":"http://a/","apikey":"kkkkkkkkkk","failover":999},{"id":2,"url":"http://b/","apikey":"kkkkkkkkkk","failover":2}],"routes":{}}"#;
+        let raw = r#"{"version":2,"endpoints":[{"id":1,"url":"http://a/","apikey":"kkkkkkkkkk","failover":{"endpoint":999,"model":"fb"}},{"id":2,"url":"http://b/","apikey":"kkkkkkkkkk","failover":{"endpoint":2,"model":"fb"}}],"routes":{}}"#;
         fs::write(&path, raw).expect("写入手 craft（id1 悬空容灾、id2 自指容灾）");
         let st = OpenaiStore::load_from(path.clone());
         let v = st.view();
         assert_eq!(v.endpoints.len(), 2, "悬空 failover 只置 null、条目保留");
         assert_eq!(v.endpoints[0].failover, None, "悬空指针置 null");
-        assert_eq!(v.endpoints[1].failover, Some(2), "自指容灾合法装载");
+        assert_eq!(v.endpoints[1].failover, Some(target(2, "fb")), "自指容灾合法装载（指针自带 model）");
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         fs::remove_file(&path).ok();
     }
@@ -1013,14 +1030,14 @@ mod tests {
         let mut st = OpenaiStore::load_from(path.clone());
         let a = st.endpoint_add("http://a/", "kkkkkkkkkk").expect("a");
         let b = st.endpoint_add("http://b/", "kkkkkkkkkk").expect("b");
-        st.endpoint_update(a.id, &EndpointPatch { failover: Some(Some(b.id)), ..Default::default() })
+        st.endpoint_update(a.id, &EndpointPatch { failover: Some(Some(target(b.id, "fb"))), ..Default::default() })
             .expect("a→b 容灾");
         match st.endpoint_remove(b.id) {
             Err(err) => assert!(err.contains(&format!("容灾@端点{}", a.id)), "错误须列容灾引用方: {err}"),
             Ok(_) => panic!("被容灾引用端点不得删除"),
         }
         // b 再加自指容灾（b→b 与 a→b 并存）：b 被两条指针引用，错误列全引用方。
-        st.endpoint_update(b.id, &EndpointPatch { failover: Some(Some(b.id)), ..Default::default() })
+        st.endpoint_update(b.id, &EndpointPatch { failover: Some(Some(target(b.id, "fb"))), ..Default::default() })
             .expect("b 自指容灾（覆写 a 指向后另立）");
         match st.endpoint_remove(b.id) {
             Err(err) => {
@@ -1101,12 +1118,13 @@ mod tests {
                 &EndpointPatch {
                     active_limit: Some(0),
                     failover_hops: Some(16),
-                    failover: Some(Some(e.id)),
+                    failover: Some(Some(target(e.id, "fb"))),
                     upscale: Some(vec![vec![target(e.id, "pro")]]),
                 },
             )
             .expect("合法补丁");
-        assert_eq!((v.active_limit, v.failover_hops, v.failover), (0, 16, Some(e.id)));
+        assert_eq!((v.active_limit, v.failover_hops), (0, 16));
+        assert_eq!(v.failover, Some(target(e.id, "fb")), "补丁回显含指针自带 model");
         // 越界 hops → Err 含「非法」（400 分流）、表不动。
         match st.endpoint_update(e.id, &EndpointPatch { failover_hops: Some(17), ..Default::default() }) {
             Err(err) => assert!(err.contains("非法"), "hops=17 须拒含「非法」: {err}"),
@@ -1121,7 +1139,7 @@ mod tests {
             Ok(_) => panic!("悬空升档成员须拒"),
         }
         // 悬空 failover 重指 → 404 分流。
-        match st.endpoint_update(e.id, &EndpointPatch { failover: Some(Some(404)), ..Default::default() }) {
+        match st.endpoint_update(e.id, &EndpointPatch { failover: Some(Some(target(404, "m"))), ..Default::default() }) {
             Err(err) => assert!(err.contains("不存在"), "悬空容灾拒: {err}"),
             Ok(_) => panic!("悬空容灾指针须拒"),
         }
@@ -1206,7 +1224,7 @@ mod tests {
         let v = st.view();
         assert_eq!(v.routes["dup"].targets[0].model, "last", "重复 JSON 键 last-wins");
         let e = &v.endpoints[0];
-        assert_eq!((e.active_limit, e.failover_hops, e.failover, e.upscale.len()), (3, 4, None, 0), "v2 字段 serde 默认");
+        assert_eq!((e.active_limit, e.failover_hops, e.failover.clone(), e.upscale.len()), (3, 4, None, 0), "v2 字段 serde 默认");
         fs::remove_file(&path).ok();
     }
 
@@ -1222,7 +1240,7 @@ mod tests {
             e.id,
             &EndpointPatch {
                 active_limit: Some(7),
-                failover: Some(Some(e.id)),
+                failover: Some(Some(target(e.id, "fb"))),
                 upscale: Some(vec![vec![target(e.id, "pro")]]),
                 ..Default::default()
             },
@@ -1234,7 +1252,7 @@ mod tests {
         assert!(json.contains("sk-abc…7890"), "视图含脱敏形");
         assert!(json.contains(r#""active_limit":7"#), "视图含 v2 字段: {json}");
         assert!(json.contains(r#""failover_hops":4"#));
-        assert!(json.contains(r#""failover":1"#));
+        assert!(json.contains(r#""failover":{"endpoint":1,"model":"fb"}"#), "容灾指针 v2 形: {json}");
         assert!(json.contains(r#""targets":[{"endpoint":1,"model":"real-model"}]"#), "routes v2 值形: {json}");
         let snap = st.snapshot();
         let p = &snap.routes["route-gpt"];
@@ -1249,7 +1267,7 @@ mod tests {
         // Manual-QA（数据面即一等真面）：v2 样例档 → load → view JSON dump 打印；
         // 再喂 v1 旧档断言空表 + 字节恒等（前后摘要打印）。输出进 t1-store.txt。
         let path = selftest_path("qa_v2_dump");
-        let v2 = r#"{"version":2,"endpoints":[{"id":1,"url":"http://a/","apikey":"kkkkkkkkkk","active_limit":0,"failover_hops":8,"failover":null,"upscale":[[{"endpoint":2,"model":"pro"}]]},{"id":2,"url":"https://b/","apikey":"sk-abcdefghij1234567890","failover":1}],"routes":{"gpt":{"targets":[{"endpoint":1,"model":"m-a"},{"endpoint":2,"model":"m-b"}]}}}"#;
+        let v2 = r#"{"version":2,"endpoints":[{"id":1,"url":"http://a/","apikey":"kkkkkkkkkk","active_limit":0,"failover_hops":8,"failover":null,"upscale":[[{"endpoint":2,"model":"pro"}]]},{"id":2,"url":"https://b/","apikey":"sk-abcdefghij1234567890","failover":{"endpoint":1,"model":"fb-legacy"}}],"routes":{"gpt":{"targets":[{"endpoint":1,"model":"m-a"},{"endpoint":2,"model":"m-b"}]}}}"#;
         fs::write(&path, v2).expect("写入 v2 样例");
         let st = OpenaiStore::load_from(path.clone());
         let dump = serde_json::to_string_pretty(&st.view()).expect("view 序列化");
