@@ -1,6 +1,10 @@
 //! /v1 中继服务层：model 路由 + 共享 client + tee 直通 + OpenAI 错误壳（计划 openai-proxy T3）。
 //!
-//! 语义（计划 todo 3 步骤 ①..⑨，蓝本 `http_proxy/proxy.rs`）：
+//! 语义（计划 todo 3 步骤 ⓪..⑨，蓝本 `http_proxy/proxy.rs`）：
+//! - ⓪ 顶部 Bearer 授权（调研 §5-R3）：`auth.json relay.enabled` 时 `Authorization:
+//!   Bearer <t>` 与 token 集逐个常数时间比对，未命中 → 401（OpenAI 错误壳形态由
+//!   auth 模块给出，本层不重壳）；disabled（缺省）= Pass(None) 直通，现网零回归；
+//!   命中 token 名仅 `log::debug` 归因（计量按名归因 TODO 见落账处）；
 //! - ① 请求体全缓冲 ≤ [`MAX_BODY_BYTES`]（超限 413 中文壳）→ serde 解析（失败 400 壳）；
 //! - ② 取 `model` → RwLock 读**快照-克隆-放锁**（锁内零 I/O；在途请求跑克隆快照，
 //!   端点中途被删不受影响）→ miss → 404 壳「模型 X 无路由」；
@@ -50,6 +54,7 @@ use ntex::util::Bytes;
 use ntex::web;
 use serde_json::{Value, json};
 
+use crate::auth::{self, AuthCfg, RelayVerdict};
 use crate::openai_proxy::metrics::Metrics;
 use crate::openai_proxy::usage::{self, TeeParser};
 use crate::prelude::AppState;
@@ -242,13 +247,36 @@ where
     }
 }
 
-/// 中继主链（三端点共用，`op` = 剥去 `/v1/` 前缀后的上游路径尾）。
+/// 中继主链入口：判定配置 = 生效的 `auth::config()`（与 [`auth::relay_authorize`]
+/// 判定源恒等）；完整语义（⓪..⑨）见 [`relay_with`]。
 async fn relay(
     op: &'static str,
     state: &AppState,
     req: web::HttpRequest,
     payload: web::types::Payload,
 ) -> web::HttpResponse {
+    relay_with(op, state, req, payload, auth::config()).await
+}
+
+/// 中继主链（三端点共用，`op` = 剥去 `/v1/` 前缀后的上游路径尾）。cfg 注入切口
+/// （镜像 [`set_header_timeout`] 测试缝语义）：生产经 [`relay`] 注 `auth::config()`，
+/// 测试注入测试 cfg 直接驱动 relay.enabled 矩阵。
+async fn relay_with(
+    op: &'static str,
+    state: &AppState,
+    req: web::HttpRequest,
+    payload: web::types::Payload,
+    cfg: &AuthCfg,
+) -> web::HttpResponse {
+    // ⓪ Bearer 授权：Reject 短路直回（401 的 OpenAI 错误壳形态由 auth 模块给出，
+    // 本层不重壳）；Pass(name) 续航，name 仅 debug 归因。
+    let token_name = match auth::relay_authorize_with(&req, cfg) {
+        RelayVerdict::Reject(r) => return r,
+        RelayVerdict::Pass(name) => name,
+    };
+    if let Some(name) = &token_name {
+        log::debug!("[relay] Bearer 授权命中: token={name}");
+    }
     // 降级面：T4 装配前 None → 503 中文壳（空表 = 正常 miss 路径，非本支）。
     let Some(store) = &state.openai else {
         return shell(
@@ -280,8 +308,10 @@ async fn relay(
         );
     };
     // ② 快照-克隆-放锁（锁内零 I/O；guard 随语句结束释放，克隆体锁外使用）
+    //    v2 桥接波：路由值已是目标池（ResolvedPool），执行语义暂保持单目标 =
+    //    池首成员（targets[0]）；池内切换/升档/容灾执行流归 Todo 2 重做。
     let snapshot = { store.read().await.snapshot() };
-    let Some(route) = snapshot.routes.get(model).cloned() else {
+    let Some(route) = snapshot.routes.get(model).and_then(|p| p.targets.first()).cloned() else {
         return shell(
             StatusCode::NOT_FOUND,
             format!("模型 {model} 无路由（404）"),
@@ -371,6 +401,8 @@ async fn relay(
         // 上游自身错误：状态+体原样透传；计量按已观测字节兜底（错误体不作完成侧分词）。
         let resp_body = read_full(res.take_payload()).await;
         let out_bytes = resp_body.len() as u64;
+        // TODO(attribution): 计量记录（透传/SSE 流终/整读三路 record）按 Bearer
+        // token 名（token_name）归因，本装配包未接。
         let rec = usage::resolve(
             usage::extract_usage(&resp_body),
             "",
@@ -408,6 +440,14 @@ async fn relay(
     ob.body(resp_body)
 }
 
+/// POST `/v1/chat/completions` — 功能：中继到端点上游 `chat/completions`
+/// （主链 [`relay`]，改写/透传/计量语义见模块头 ①..⑨）。
+/// 请求：JSON 对象体 ≤2MB，`model`:str 必填（= 路由名，查表后改写为真实名，
+/// 其余字段透传）；query 原样拼接上游；客户端 Authorization 不透传、换配置键。
+/// 响应：上游状态+体透传（SSE tee 直通；上游 4xx/5xx 原样不包裹）；
+/// 代理生成错误走 OpenAI 中文壳：400 invalid_json/missing_model、413
+/// request_too_large、404 model_not_found、502 upstream_connect、504
+/// upstream_timeout、500 invalid_credential（F2 V-1）、503 proxy_unavailable（降级）。
 async fn chat_completions(
     state: &AppState,
     _rs: (),
@@ -417,6 +457,8 @@ async fn chat_completions(
     relay("chat/completions", state, req, payload).await
 }
 
+/// POST `/v1/completions` — 功能/请求/响应同 [`chat_completions`]，
+/// 仅上游路径尾换为 `completions`。
 async fn completions(
     state: &AppState,
     _rs: (),
@@ -426,6 +468,8 @@ async fn completions(
     relay("completions", state, req, payload).await
 }
 
+/// POST `/v1/embeddings` — 功能/请求/响应同 [`chat_completions`]，
+/// 仅上游路径尾换为 `embeddings`（上游不报 completion_tokens，计量按 0 计）。
 async fn embeddings(
     state: &AppState,
     _rs: (),
@@ -435,7 +479,11 @@ async fn embeddings(
     relay("embeddings", state, req, payload).await
 }
 
-/// ⑨ catch-all：未知 /v1 路径 → 404 OpenAI 中文壳（防 ntex 裸 404 破 IS-7「全壳」）。
+/// ⑨ catch-all `/v1/{_tail}*`（方法 ANY）— 功能：兜住前述路由未命中的全部 /v1
+/// 路径（防 ntex 裸 404 破 IS-7「全壳」）。
+/// 请求：任意方法、任意体/头（一律不解析，只读 method 与 path）。
+/// 响应：恒 404 OpenAI 中文壳 `{"error":{"message":"未知路径 <方法> <路径>（404）",
+/// "type":"invalid_request_error","code":"unknown_path"}}`。
 async fn unknown_path(state: &AppState, _rs: (), req: web::HttpRequest) -> web::HttpResponse {
     let _ = state;
     shell(
@@ -472,7 +520,7 @@ mod tests {
     use crate::api::config_router;
     use crate::http_proxy::domain::DomainStore;
     use crate::openai_proxy::metrics::Metrics;
-    use crate::openai_proxy::OpenaiStore;
+    use crate::openai_proxy::{OpenaiStore, RouteTarget};
     use crate::port_forwards::Forwards;
     use crate::prelude::{self, Identity};
     use std::collections::HashMap;
@@ -679,8 +727,9 @@ mod tests {
 
     async fn route_on(store: &Arc<RwLock<OpenaiStore>>, url: &str, route: &str, model: &str) -> u32 {
         let mut st = store.write().await;
-        let e = st.endpoint_add(url, CFG_KEY, vec![]).expect("endpoint_add");
-        st.route_add(route, e.id, model).expect("route_add");
+        let e = st.endpoint_add(url, CFG_KEY).expect("endpoint_add");
+        st.route_add(route, vec![RouteTarget { endpoint: e.id, model: model.to_owned() }])
+            .expect("route_add");
         e.id
     }
 
@@ -1209,6 +1258,122 @@ mod tests {
         handle.stop(true).await;
         std::fs::remove_dir_all(&dir).ok();
         println!("QA_CLEANUP_DIR_REMOVED={}", !dir.exists());
+    }
+
+    // ────────────────────────── ⓪ Bearer 授权（装配包 2；cfg 缝注入） ──────────────────────────
+
+    /// relay.enabled=true + 单 token {name:"t1", token:"sk-test"}（§5-R3 形态）。
+    fn bearer_cfg() -> AuthCfg {
+        AuthCfg {
+            relay: crate::auth::RelayCfg {
+                enabled: true,
+                tokens: vec![crate::auth::RelayToken {
+                    name: "t1".into(),
+                    token: "sk-test".into(),
+                }],
+            },
+            ..AuthCfg::default()
+        }
+    }
+
+    /// 无服务端进程内 AppState（handler 主链直驱）。
+    fn unit_state(tag: &str, openai: Option<Arc<RwLock<OpenaiStore>>>) -> (prelude::AppState, PathBuf) {
+        let dir = tmp_dir(tag);
+        let st = prelude::AppState {
+            identity: Identity { identity: "relay-gate-test".to_string() },
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            forwards: Arc::new(tokio::sync::Mutex::new(Forwards::new_with_path(dir.join("port.json")))),
+            proxies: None,
+            domains: Arc::new(DomainStore::new(
+                dir.join("certs"),
+                dir.join("ssldomain.json"),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/selfsign.sh"),
+            )),
+            proxy_spawner: None,
+            openai,
+            openai_metrics: Arc::new(Metrics::default()),
+        };
+        (st, dir)
+    }
+
+    fn resp_body_text(resp: &mut web::HttpResponse) -> String {
+        use ntex::http::body::{Body, ResponseBody};
+        match resp.take_body() {
+            ResponseBody::Body(Body::Bytes(b)) | ResponseBody::Other(Body::Bytes(b)) => {
+                String::from_utf8(b.to_vec()).expect("utf-8 body")
+            }
+            ResponseBody::Body(Body::Empty | Body::None)
+            | ResponseBody::Other(Body::Empty | Body::None) => String::new(),
+            _ => panic!("测试响应应为 Bytes/空形态"),
+        }
+    }
+
+    #[ntex::test]
+    async fn Bearer缺失或错token_401_OpenAI壳不触上游() {
+        let (be, hits, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
+        let (st, dir) = unit_state("bearer", Some(Arc::clone(&store)));
+        let cfg = bearer_cfg();
+        for (label, auth) in [("缺头", None), ("错token", Some("Bearer sk-nope"))] {
+            let mut tr = ntex::web::test::TestRequest::post().uri("/v1/chat/completions");
+            if let Some(a) = auth {
+                tr = tr.header(AUTHORIZATION, a);
+            }
+            let (req, payload, _) = tr
+                .payload(r#"{"model":"gpt-a","messages":[]}"#)
+                .to_http_parts();
+            let mut resp = relay_with("chat/completions", &st, req, web::types::Payload(payload), &cfg).await;
+            assert_eq!(resp.status(), 401, "{label}");
+            assert_eq!(
+                resp.headers().get(ntex::http::header::WWW_AUTHENTICATE).unwrap().to_str().unwrap(),
+                "Bearer",
+                "{label}"
+            );
+            let text = resp_body_text(&mut resp);
+            assert!(
+                text.contains(r#""type":"invalid_request_error""#)
+                    && text.contains(r#""code":"invalid_api_key""#),
+                "{label} 须 OpenAI 错误壳: {text}"
+            );
+        }
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 0, "门拒不触上游");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn Bearer正确token达既有主链_改写与凭证替换照常() {
+        let (be, hits, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-gpt-9").await;
+        let (st, dir) = unit_state("bearer_ok", Some(Arc::clone(&store)));
+        let (req, payload, _) = ntex::web::test::TestRequest::post()
+            .uri("/v1/chat/completions")
+            .header(AUTHORIZATION, "Bearer sk-test")
+            .payload(std::str::from_utf8(PROMPT_BODY).unwrap())
+            .to_http_parts();
+        let mut resp = relay_with("chat/completions", &st, req, web::types::Payload(payload), &bearer_cfg()).await;
+        let text = resp_body_text(&mut resp);
+        assert_eq!(resp.status(), 200, "{text}");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "过门后照常回源");
+        assert!(text.contains(r#""model":"real-gpt-9""#), "model 改写照常: {text}");
+        assert!(text.contains(&format!("Bearer {CFG_KEY}")), "配置键注入照常: {text}");
+        assert_eq!(st.openai_metrics.totals().reqs, 1, "过门请求照常落账");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn relay关闭态_Pass直通_落既有miss路径() {
+        // relay.enabled=false（缝注默认 cfg）→ 无 Authorization 不 401，
+        // 行为与既往逐字一致：空表 miss 落 404 壳。
+        let (st, dir) = unit_state("relay_off", Some(empty_store()));
+        let (req, payload, _) = ntex::web::test::TestRequest::post()
+            .uri("/v1/chat/completions")
+            .payload(r#"{"model":"any"}"#)
+            .to_http_parts();
+        let resp = relay_with("chat/completions", &st, req, web::types::Payload(payload), &AuthCfg::default()).await;
+        assert_eq!(resp.status(), 404, "关闭态须直通至 miss 路径");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     const QA_PY: &str = r#"
