@@ -1,16 +1,30 @@
 <!doctype html>
-<!-- Atlas NetWork AI 中继仪表板（GET /dashboard/ai.html 由控制面装配方接线提供；本页契约：
-     GET /openai/metrics 每 1s 轮询：{totals,window,slots[60]}——坑：slots 是**环序**（非时间序），
-       绘制 60 秒时序前必须换算 age_secs（age=0 为最右当前秒、最左为最旧），
-       陈旧桶（epoch=0 或 age≥60）服务端已置 0，直接当 0 画；总量重启清零、60×1s 环窗。
-     GET /openai 初始加载 + 每次 CRUD 成功后刷新：脱敏视图 {endpoints,routes}
-       （apikey 服务端已脱敏，本页永不显示全 key）。
-     POST /openai/endpoint/add {"url","apikey","modelnames"?} · /openai/endpoint/remove {"id"}
-          /openai/route/add   {"name","endpoint","model"} · /openai/route/remove {"name"}
+<!-- Atlas NetWork AI 中继仪表板（GET /dashboard/ai.html 由控制面装配方接线提供；本页契约 v2：
+     GET /openai/metrics 每 1s 轮询：{totals,window,slots[60],loads:{"<端点id>":u64},now}
+       ——坑：slots 是**环序**（非时间序），绘制 60 秒时序前必须换算 age_secs
+       （age=0 为最右当前秒、最左为最旧），陈旧桶（epoch=0 或 age≥60）服务端已置 0，
+       直接当 0 画；总量重启清零、60×1s 环窗。
+       loads = 每端点在途实时数（键随端点建/删增减）；可超 active_limit（基座/容灾/池
+       强发不受闸）→ 徽章如实呈现：active/limit，limit=0 显示 n/∞，超阈转 error 色。
+     GET /openai 初始加载 + 每次 CRUD 成功后刷新：脱敏 v2 视图
+       {endpoints:[{id,url,apikey(已脱敏),active_limit,failover_hops,
+        failover:{endpoint,model}|null,upscale:[[{endpoint,model}]]}],
+        routes:{"<名>":{targets:[{endpoint,model}]}}}（Target={"endpoint":u32,"model":str}；
+       apikey 服务端已脱敏，本页永不显示全 key，端点编辑面不提供改 key——url/key 不可改，
+       删除重加为已知限制）。
+     POST /openai/endpoint/add    {"url","apikey","active_limit"?,"failover_hops"?,
+          "failover"?:{endpoint,model}|null,"upscale"?:[[Target]]}（可选缺/null=服务端默认）
+          /openai/endpoint/update {"id",仅出现要改的字段}——三态：缺键=不改；
+          failover:null=清除指针；upscale:null=清空全部升档组（数组=整组替换）
+          /openai/endpoint/remove {"id"}（被引用时 message 列全部引用方：路由名/升档@/容灾@）
+          /openai/route/add       {"route","targets":[≥1 Target]}（v1 旧形无 targets → 400）
+          /openai/route/update    {"route","new_name"?,"targets"?}（改名+整池替换，可一体）
+          /openai/route/remove    {"name"}
        成功恒 200 回最新脱敏视图（即上形）；失败 400/404/503，错误体
-       {"error":{"message":中文,…}} 经 snackbar 原样呈现（端点被路由引用时 message 列出路由名）。
+       {"error":{"message":中文,…}} 经 snackbar 原样呈现（引用闸拒绝列路由名/端点 id）。
      轮询失败（非 200 / fetch reject）：状态 chip 转错误态 + 一次性内联提示，保留最后数据，
-       不刷屏 snackbar。登录门由服务端 303 → /login 处理，本页不管。
+       不刷屏 snackbar。fetch 收 401 JSON（会话过期）：停止轮询 + 常驻内联横幅（含
+       /login 链接），不刷屏 snackbar；文档级 303 → /login 由服务端门管辖，本页不管。
      自包含单文件：无外部资源（无 CDN / 无 webfont）。
      设计血统：与 resources/login.html 同一 M3 令牌契约——形状/间距/排版/状态/动效令牌 +
      暗色基准表 + @media(prefers-color-scheme:light) 亮色覆盖表**整表逐字沿用**（令牌名与
@@ -312,6 +326,110 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
 }
 
 /* ============================================================
+   ④b 配置区 v2：loads 徽章 / 元信息行 / 编辑抽屉 / 紧凑控件
+       （全部复用上方令牌；新增类不引入新色值）
+   ============================================================ */
+/* loads 徽章：active/limit（limit=0 → n/∞）；超阈 = error-container 如实呈现 */
+.load{
+  flex:none;padding:1px var(--md-sys-space100);border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-surface-container-highest);color:var(--md-sys-color-on-surface-variant);
+  font-family:var(--an-num);font-variant-numeric:tabular-nums;
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+}
+.load.over{background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container)}
+/* 端点元信息行（limit/hops/升档组摘要） */
+.meta{
+  color:var(--md-sys-color-on-surface-variant);overflow-wrap:anywhere;
+  font-family:var(--an-num);font-size:var(--md-sys-typescale-label-small-size);
+  line-height:var(--md-sys-typescale-label-small-line-height);
+}
+.meta.fo{color:var(--md-sys-color-primary)}
+/* 行右侧动作栈（编辑/删除） */
+.acts{flex:none;display:flex;flex-direction:column;gap:var(--md-sys-space25)}
+/* 编辑抽屉：比 well 抬一层的容器（container），outline-variant 描边 */
+.edit{
+  display:flex;flex-direction:column;gap:var(--md-sys-space100);margin-top:var(--md-sys-space100);
+  padding:var(--md-sys-space150);
+  background:var(--md-sys-color-surface-container);
+  border:1px solid var(--md-sys-color-outline-variant);
+  border-radius:var(--md-sys-shape-corner-small);
+}
+.e-title{
+  color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);letter-spacing:var(--md-sys-typescale-label-small-tracking);
+}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:var(--md-sys-space100)}
+@media (max-width:420px){.grid2{grid-template-columns:1fr}}
+/* 紧凑表单（抽屉与动态行内）：mini filled 控件，同令牌缩小档 */
+.ctl{
+  min-width:0;height:36px;padding:0 var(--md-sys-space100);
+  font-family:inherit;font-size:var(--md-sys-typescale-body-small-size);
+  line-height:var(--md-sys-typescale-body-small-line-height);
+  color:var(--md-sys-color-on-surface);caret-color:var(--md-sys-color-primary);
+  background:var(--md-sys-color-surface-container-highest);
+  border:none;border-bottom:1px solid var(--md-sys-color-outline);
+  border-radius:var(--md-sys-shape-corner-extra-small) var(--md-sys-shape-corner-extra-small) 0 0;
+  outline:none;
+}
+.ctl:focus{border-bottom-color:var(--md-sys-color-primary)}
+.ctl.num{font-family:var(--an-num);font-variant-numeric:tabular-nums}
+.csel{position:relative;flex:1 1 120px;min-width:0}
+.csel::after{ /* select 下拉角标（同 .fld.sel::before 配方缩小档） */
+  content:"";position:absolute;right:var(--md-sys-space100);top:50%;margin-top:-2px;
+  border:4px solid transparent;border-top-color:var(--md-sys-color-on-surface-variant);pointer-events:none;
+}
+.csel select.ctl{appearance:none;-webkit-appearance:none;cursor:pointer;width:100%;padding-right:var(--md-sys-space300)}
+.csel select.ctl:disabled{opacity:var(--md-sys-state-disabled-opacity)}
+/* 紧凑文本按钮（M3 tonal / outlined 缩小档） */
+.tbtn{
+  position:relative;flex:none;display:inline-flex;align-items:center;justify-content:center;gap:var(--md-sys-space50);
+  height:32px;padding:0 var(--md-sys-space150);border:none;cursor:pointer;isolation:isolate;
+  border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container);
+  font-family:inherit;font-size:var(--md-sys-typescale-label-small-size);
+  line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);touch-action:manipulation;
+}
+.tbtn::after{
+  content:"";position:absolute;inset:0;border-radius:inherit;background:transparent;pointer-events:none;
+  transition:background-color var(--md-sys-motion-duration-short2) var(--md-sys-motion-easing-standard);
+}
+.tbtn:hover:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-secondary-container) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+.tbtn:active:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-secondary-container) calc(var(--md-sys-state-pressed-opacity) * 100%),transparent)}
+.tbtn:focus-visible{outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);outline-offset:var(--md-sys-state-focus-outer-offset)}
+.tbtn:disabled{opacity:var(--md-sys-state-disabled-opacity);cursor:default}
+.tbtn.ghost{background:transparent;color:var(--md-sys-color-primary);border:1px solid var(--md-sys-color-outline)}
+.tbtn.ghost:hover:not(:disabled)::after,.tbtn.ghost:active:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-primary) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+.tbtn.danger{background:transparent;color:var(--md-sys-color-error);border:1px solid var(--md-sys-color-outline)}
+.tbtn.danger:hover:not(:disabled)::after,.tbtn.danger:active:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-error) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+/* 升档组 / 路由池动态行 */
+.grp{
+  display:flex;flex-direction:column;gap:var(--md-sys-space50);
+  padding:var(--md-sys-space100);
+  background:var(--md-sys-color-surface-container-low);
+  border:1px solid var(--md-sys-color-outline-variant);
+  border-radius:var(--md-sys-shape-corner-small);
+}
+.gh{display:flex;align-items:center;gap:var(--md-sys-space75)}
+.gt{
+  flex:1;min-width:0;color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);
+}
+.mrow{display:flex;align-items:center;gap:var(--md-sys-space50);flex-wrap:wrap}
+.mrow input.ctl{flex:1 1 100px}
+.acts2{flex:none;display:flex;gap:var(--md-sys-space25)}
+/* 路由池有序展示 */
+.tchips{display:flex;flex-wrap:wrap;align-items:center;gap:var(--md-sys-space50);margin-top:var(--md-sys-space25)}
+/* 会话过期横幅内的登录链接（同色下划线，不引入新色值） */
+.notice a{color:inherit;font-weight:var(--md-sys-typescale-label-large-weight);text-decoration:underline}
+
+.iconbtn.sm{width:28px;height:28px}
+.iconbtn.sm .ic{width:16px;height:16px}
+.iconbtn:disabled{opacity:var(--md-sys-state-disabled-opacity);cursor:default}
+
+/* ============================================================
    ⑤ M3 filled 文本框 / select（与 login 同法：container-highest 顶圆角字段 +
       :placeholder-shown 浮动标签 + primary 活动指示条；扩展 select 与尾部图标槽）
    ============================================================ */
@@ -454,7 +572,7 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
 
 @media (prefers-reduced-motion:reduce){
   .card{animation:none}
-  .btn::after,.iconbtn::after,.fldend::after,.fld label,.fld::after,.chip,.snackbar{transition:none}
+  .btn::after,.iconbtn::after,.fldend::after,.tbtn::after,.fld label,.fld::after,.chip,.snackbar{transition:none}
 }
 </style>
 </head>
@@ -478,6 +596,12 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
   <p class="notice" id="notice" aria-live="polite" hidden>
     <svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.2"/><path d="M9 5.6v4.6"/><circle cx="9" cy="12.9" r=".4" fill="currentColor"/></svg>
     <span id="noticeText"></span>
+  </p>
+
+  <!-- 会话过期（fetch 收 401 JSON）：常驻横幅 + 登录链接；轮询已停，不刷屏 snackbar -->
+  <p class="notice" id="authBan" role="alert" hidden>
+    <svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.2"/><path d="M9 5.6v4.6"/><circle cx="9" cy="12.9" r=".4" fill="currentColor"/></svg>
+    <span>会话已过期，请<a href="/login?next=/dashboard/ai.html">重新登录</a>后刷新本页继续操作。</span>
   </p>
 
   <!-- KPI 卡片区（数据源 GET /openai/metrics，1s 轮询） -->
@@ -535,7 +659,7 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
     <section class="card panel dC" aria-label="上游端点配置">
       <div class="p-head">
         <h2 class="p-title">上游端点</h2>
-        <p class="p-note">POST /openai/endpoint/add · remove</p>
+        <p class="p-note">POST /openai/endpoint/add · update · remove</p>
       </div>
       <div class="list" id="epList"><p class="empty">正在加载配置…</p></div>
       <form class="form" id="epForm" novalidate>
@@ -553,10 +677,25 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
             <svg class="ic ic-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z"/><path d="M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z"/><path d="m4 4 16 16"/></svg>
           </button>
         </div>
-        <div class="fld" id="fMd">
-          <input id="epMd" placeholder=" " autocomplete="off" spellcheck="false" maxlength="512">
-          <label for="epMd">模型名（可选，逗号分隔）</label>
+        <div class="grid2">
+          <div class="fld" id="fAL">
+            <input id="epAL" type="number" min="0" max="4294967295" step="1" placeholder=" ">
+            <label for="epAL">并发上限（可选，空=默认）</label>
+          </div>
+          <div class="fld" id="fFH">
+            <input id="epFH" type="number" min="1" max="16" step="1" placeholder=" ">
+            <label for="epFH">容灾跳数 1–16（可选）</label>
+          </div>
         </div>
+        <div class="e-title">容灾指针（可选：本端点暂不可用时沿指针跳转）</div>
+        <div class="mrow">
+          <span class="csel"><select class="ctl" id="epFoEp"></select></span>
+          <input class="ctl" id="epFoModel" placeholder="跳转后真实模型名" maxlength="128"
+                 autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off">
+        </div>
+        <div class="e-title">升档组（可选：组内任一成员空闲即升档，成员按序轮询）</div>
+        <div class="list" id="epUps"></div>
+        <div><button type="button" class="tbtn ghost" id="epUpsAdd">+ 升档组</button></div>
         <p class="err" id="epErr" aria-live="polite">
           <svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 1.8 16.8 16H1.2L9 1.8Z"/><path d="M9 6.8v3.8"/><circle cx="9" cy="13.4" r=".5" fill="currentColor"/></svg>
           <span id="epErrText"></span>
@@ -568,7 +707,7 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
     <section class="card panel dC" aria-label="模型路由配置">
       <div class="p-head">
         <h2 class="p-title">模型路由</h2>
-        <p class="p-note">POST /openai/route/add · remove</p>
+        <p class="p-note">POST /openai/route/add · update · remove</p>
       </div>
       <div class="list" id="rtList"><p class="empty">正在加载配置…</p></div>
       <form class="form" id="rtForm" novalidate>
@@ -577,15 +716,9 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
                  autocapitalize="none" autocorrect="off" maxlength="128">
           <label for="rtName">路由名（必填，即请求 model）</label>
         </div>
-        <div class="fld sel" id="fRtEp">
-          <label for="rtEp">上游端点</label>
-          <select id="rtEp"><option value="" disabled selected>（暂无端点）</option></select>
-        </div>
-        <div class="fld" id="fRtModel">
-          <input id="rtModel" placeholder=" " autocomplete="off" spellcheck="false"
-                 autocapitalize="none" autocorrect="off" maxlength="128">
-          <label for="rtModel">真实模型名（必填，转发时替换 model）</label>
-        </div>
+        <div class="e-title">目标池（按序尝试，暂不可用自动切下一目标；≥1 个）</div>
+        <div class="list" id="rtPool"></div>
+        <div><button type="button" class="tbtn ghost" id="rtPoolAdd">+ 添加目标</button></div>
         <p class="err" id="rtErr" aria-live="polite">
           <svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 1.8 16.8 16H1.2L9 1.8Z"/><path d="M9 6.8v3.8"/><circle cx="9" cy="13.4" r=".5" fill="currentColor"/></svg>
           <span id="rtErrText"></span>
@@ -795,6 +928,7 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
     $("kIn").textContent = fmtBytes(t.in_bytes);
     $("kOut").textContent = "出 " + fmtBytes(t.out_bytes);
     $("kEst").textContent = fmtInt(t.estimated_count);
+    updateBadges(m.loads);
     drawChart();
   }
 
@@ -811,26 +945,37 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
   }
   var busy = false;
   function poll() {
-    if (busy || document.hidden) return; /* 后台页不轮询（手机省电） */
+    if (busy || document.hidden || authExpired) return; /* 后台页不轮询（手机省电）；会话过期后停轮询 */
     busy = true;
     fetch("/openai/metrics", { credentials: "same-origin" }).then(function (r) {
+      if (r.status === 401) { markAuthExpired(); return null; } /* 会话过期：常驻横幅，不刷屏 */
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (m) {
-      applyMetrics(m); setPoll(true);
+      if (m) { applyMetrics(m); setPoll(true); }
     }, function (e) {
       setPoll(false, (e && e.message) || "网络异常");
     }).then(function () { busy = false; });
   }
 
   /* ================================================================
-     配置视图（GET /openai 与 POST 成功回包同形）：
-       {endpoints:[{id,url,apikey(脱敏),modelnames[]}], routes:{名:{endpoint,model}}}
-     ================================================================ */
-  var epList = $("epList"), rtList = $("rtList"), epSel = $("rtEp");
+     配置视图 v2（GET /openai 与 POST 成功回包同形）：
+       {endpoints:[{id,url,apikey(脱敏),active_limit,failover_hops,
+         failover:{endpoint,model}|null,upscale:[[Target]]}],
+        routes:{名:{targets:[Target]}}}        Target={"endpoint":u32,"model":str}
+       ================================================================ */
+  var epList = $("epList"), rtList = $("rtList");
+  var viewEps = [];    /* 最新脱敏视图端点数组：所有端点下拉的数据源 */
+  var lastLoads = {};  /* 最近一次 metrics.loads（配置重渲染后回填徽章） */
+  var loadBadges = {}; /* 端点 id(字符串) → {el, limit} */
 
-  function iconBtn(paths, label, fn) {
-    var b = el("button", "iconbtn danger");
+  var ICON_X = ["M6 6l12 12", "M18 6 6 18"];
+  var ICON_PEN = ["M4 20l4.6-.9L20 7.7 16.3 4 5 15.4 4 20Z", "M15.2 5.1l3.7 3.7"];
+  var ICON_UP = ["M12 19V5", "m5 12 7-7 7 7"];
+  var ICON_DOWN = ["M12 5v14", "m19 12-7 7-7-7"];
+
+  function iconBtn(cls, label, fn, paths) {
+    var b = el("button", "iconbtn" + (cls ? " " + cls : ""));
     b.type = "button";
     b.setAttribute("aria-label", label);
     b.title = label;
@@ -838,74 +983,371 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
     b.addEventListener("click", fn);
     return b;
   }
+  function tbtn(label, cls, fn) {
+    var b = el("button", "tbtn" + (cls ? " " + cls : ""), label);
+    b.type = "button";
+    b.addEventListener("click", fn);
+    return b;
+  }
 
+  /* ---------- 端点下拉（共享 viewEps；重建时尽量保留当前选择） ---------- */
+  function fillEpSelect(sel, blankText, selected) {
+    var cur = (selected === undefined || selected === null) ? "" : String(selected);
+    sel.replaceChildren();
+    if (blankText) {
+      var o = el("option", null, blankText);
+      o.value = "";
+      sel.appendChild(o);
+    }
+    for (var i = 0; i < viewEps.length; i++) {
+      sel.appendChild(el("option", null,
+        "#" + String(viewEps[i].id) + " · " + String(viewEps[i].url == null ? "" : viewEps[i].url)
+      )).value = String(viewEps[i].id);
+    }
+    if (!viewEps.length && !blankText) {
+      var e = el("option", null, "（暂无端点，请先添加）");
+      e.value = ""; e.disabled = true; e.selected = true;
+      sel.appendChild(e);
+    }
+    sel.value = cur;
+    if (sel.selectedIndex < 0) sel.selectedIndex = 0;
+  }
+  function markEpSelect(sel, blankText) {
+    sel.dataset.epopt = "1";
+    if (blankText) sel.dataset.blank = blankText;
+    return sel;
+  }
+  function refreshAllEpSelects() {
+    var list = document.querySelectorAll("select.ctl[data-epopt]");
+    for (var i = 0; i < list.length; i++) {
+      fillEpSelect(list[i], list[i].dataset.blank || "", list[i].value);
+    }
+  }
+
+  /* ---------- 有序成员/目标行（升档组成员与路由池目标共用） ---------- */
+  function syncRows(container) { /* 首/末行禁用上移/下移 */
+    if (!container) return;
+    var rows = [].filter.call(container.children, function (c) { return c.classList.contains("mrow"); });
+    for (var i = 0; i < rows.length; i++) {
+      var bs = rows[i].querySelectorAll("button[data-mv]");
+      for (var j = 0; j < bs.length; j++) {
+        bs[j].disabled = (bs[j].dataset.mv === "-1") ? i === 0 : i === rows.length - 1;
+      }
+    }
+  }
+  function renumberGroups(container) { /* 升档组标题按序重编号 + 组内行状态同步 */
+    var grps = [].filter.call(container.children, function (c) { return c.classList.contains("grp"); });
+    for (var i = 0; i < grps.length; i++) {
+      var t = grps[i].querySelector(".gt");
+      if (t) t.textContent = "组 " + (i + 1) + "（空闲即升档，按序轮询）";
+      syncRows(grps[i]);
+    }
+  }
+  function moveRow(row, dir) {
+    var p = row.parentNode;
+    if (dir < 0 && row.previousElementSibling) p.insertBefore(row, row.previousElementSibling);
+    if (dir > 0 && row.nextElementSibling) p.insertBefore(row.nextElementSibling, row);
+  }
+  function memberRow(epId, model, movable, after) {
+    var row = el("div", "mrow");
+    var cs = el("span", "csel");
+    var sel = markEpSelect(el("select", "ctl"), "");
+    fillEpSelect(sel, "", epId);
+    cs.appendChild(sel);
+    row.appendChild(cs);
+    var inp = el("input", "ctl");
+    inp.placeholder = "模型名（必填）";
+    inp.maxLength = 128;
+    inp.value = model || "";
+    inp.autocomplete = "off"; inp.spellcheck = false;
+    inp.autocapitalize = "none"; inp.autocorrect = "off";
+    row.appendChild(inp);
+    var acts = el("div", "acts2");
+    if (movable) {
+      var up = iconBtn("sm", "上移", function () { moveRow(row, -1); after(); }, ICON_UP);
+      var dn = iconBtn("sm", "下移", function () { moveRow(row, 1); after(); }, ICON_DOWN);
+      up.dataset.mv = "-1"; dn.dataset.mv = "1";
+      acts.appendChild(up); acts.appendChild(dn);
+    }
+    acts.appendChild(iconBtn("danger sm", "移除该目标", function () {
+      row.parentNode.removeChild(row); after();
+    }, ICON_X));
+    row.appendChild(acts);
+    row._sel = sel; row._inp = inp;
+    return row;
+  }
+  function readTargets(container) { /* 收集 .mrow → targets（校验：端点已选 + 模型名非空） */
+    var rows = container.querySelectorAll(".mrow"), out = [];
+    for (var i = 0; i < rows.length; i++) {
+      var ep = rows[i]._sel.value, model = rows[i]._inp.value.trim();
+      if (!ep || !model) return { err: "每个目标需选择端点并填写模型名（第 " + (i + 1) + " 行）" };
+      out.push({ endpoint: Number(ep), model: model });
+    }
+    return { targets: out };
+  }
+
+  /* ---------- 升档组编辑器（组序 = DOM 序；组内成员序 = DOM 序） ---------- */
+  function upGroup(container, members) {
+    var g = el("div", "grp");
+    var gh = el("div", "gh");
+    gh.appendChild(el("span", "gt", "组"));
+    gh.appendChild(iconBtn("danger sm", "移除该升档组", function () {
+      container.removeChild(g); renumberGroups(container);
+    }, ICON_X));
+    g.appendChild(gh);
+    var after = function () { renumberGroups(container); };
+    var ms = Array.isArray(members) ? members : [];
+    for (var i = 0; i < ms.length; i++) g.appendChild(memberRow(ms[i].endpoint, ms[i].model, true, after));
+    g.appendChild(tbtn("+ 成员", "ghost", function () {
+      g.appendChild(memberRow("", "", true, after)); after();
+    }));
+    return g;
+  }
+  function readUpscale(container) {
+    var grps = container.querySelectorAll(".grp"), out = [];
+    for (var i = 0; i < grps.length; i++) {
+      var r = readTargets(grps[i]);
+      if (r.err) return { err: "升档组 " + (i + 1) + "：" + r.err };
+      if (!r.targets.length) return { err: "升档组 " + (i + 1) + " 没有成员（移除该组或点「+ 成员」补上）" };
+      out.push(r.targets);
+    }
+    return { groups: out };
+  }
+
+  /* ---------- loads 徽章：active/limit（0→∞；超阈 error 色如实呈现） ---------- */
+  function updateBadges(loads) {
+    loads = (loads && typeof loads === "object") ? loads : {};
+    lastLoads = loads;
+    for (var k in loadBadges) {
+      if (!Object.prototype.hasOwnProperty.call(loadBadges, k)) continue;
+      var b = loadBadges[k];
+      var a = Math.max(0, Math.floor(Number(loads[k]) || 0));
+      b.el.textContent = fmtInt(a) + "/" + (b.limit === 0 ? "∞" : fmtInt(b.limit));
+      b.el.classList.toggle("over", b.limit > 0 && a > b.limit);
+    }
+  }
+
+  /* ---------- 端点编辑抽屉（endpoint/update：只提交改动字段；清除控件走显式 null） ---------- */
+  function epDrawer(ep) {
+    var d = el("div", "edit");
+    d.appendChild(el("div", "e-title",
+      "编辑端点 #" + ep.id + "（URL/Key 不可改，需变更请删除重加；仅提交改动字段）"));
+    var alIn = el("input", "ctl num");
+    alIn.type = "number"; alIn.min = "0"; alIn.max = "4294967295"; alIn.step = "1";
+    alIn.value = String(ep.active_limit == null ? "" : ep.active_limit);
+    var fhIn = el("input", "ctl num");
+    fhIn.type = "number"; fhIn.min = "1"; fhIn.max = "16"; fhIn.step = "1";
+    fhIn.value = String(ep.failover_hops == null ? "" : ep.failover_hops);
+    function cell(labelText, input) {
+      var c = el("div", "mrow");
+      c.appendChild(el("span", "gt", labelText));
+      c.appendChild(input);
+      return c;
+    }
+    var g2 = el("div", "grid2");
+    g2.appendChild(cell("并发上限", alIn));
+    g2.appendChild(cell("容灾跳数", fhIn));
+    d.appendChild(g2);
+    d.appendChild(tbtn("保存数值", "", function () {
+      var body = { id: ep.id }, n = 0;
+      var v1 = alIn.value.trim();
+      if (v1 !== "") {
+        var a = Number(v1);
+        if (!isFinite(a) || a < 0 || Math.floor(a) !== a) { toast("并发上限须为 ≥0 整数", true); return; }
+        if (a !== ep.active_limit) { body.active_limit = a; n++; }
+      }
+      var v2 = fhIn.value.trim();
+      if (v2 !== "") {
+        var h = Number(v2);
+        if (!isFinite(h) || h < 1 || h > 16 || Math.floor(h) !== h) { toast("容灾跳数须为 1–16 整数", true); return; }
+        if (h !== ep.failover_hops) { body.failover_hops = h; n++; }
+      }
+      if (!n) { toast("数值无改动", false); return; }
+      postJson("/openai/endpoint/update", body, "已更新端点 #" + ep.id);
+    }));
+
+    /* 容灾指针：设置（重指）/ 清除（显式 failover:null） */
+    d.appendChild(el("div", "e-title", "容灾指针（沿链跳转，visited 去重 + 跳数上限收敛）"));
+    var foSel = markEpSelect(el("select", "ctl"), "（不设）");
+    fillEpSelect(foSel, "（不设）", ep.failover && ep.failover.endpoint ? ep.failover.endpoint : "");
+    foSel.disabled = !viewEps.length;
+    var foIn = el("input", "ctl");
+    foIn.placeholder = "跳转后真实模型名"; foIn.maxLength = 128;
+    foIn.value = ep.failover && ep.failover.model ? String(ep.failover.model) : "";
+    foIn.autocomplete = "off"; foIn.spellcheck = false;
+    var rowFo = el("div", "mrow");
+    var csFo = el("span", "csel"); csFo.appendChild(foSel);
+    rowFo.appendChild(csFo); rowFo.appendChild(foIn);
+    rowFo.appendChild(tbtn("设置", "", function () {
+      if (!foSel.value) { toast("请选择容灾目标端点", true); return; }
+      var m = foIn.value.trim();
+      if (!m) { toast("容灾跳转需填写模型名", true); return; }
+      postJson("/openai/endpoint/update",
+        { id: ep.id, failover: { endpoint: Number(foSel.value), model: m } },
+        "已设置端点 #" + ep.id + " 容灾指针");
+    }));
+    rowFo.appendChild(tbtn("清除", "danger", function () {
+      postJson("/openai/endpoint/update", { id: ep.id, failover: null }, "已清除端点 #" + ep.id + " 容灾指针");
+    }));
+    d.appendChild(rowFo);
+
+    /* 升档组：整组替换（upscale:[...]）/ 清空（upscale:null） */
+    d.appendChild(el("div", "e-title", "升档组（编辑后「保存升档组」整组替换）"));
+    var upsC = el("div", "list");
+    var ups = Array.isArray(ep.upscale) ? ep.upscale : [];
+    for (var gi = 0; gi < ups.length; gi++) upsC.appendChild(upGroup(upsC, ups[gi]));
+    renumberGroups(upsC);
+    d.appendChild(upsC);
+    var btnRow = el("div", "mrow");
+    btnRow.appendChild(tbtn("+ 升档组", "ghost", function () {
+      upsC.appendChild(upGroup(upsC, [])); renumberGroups(upsC);
+    }));
+    btnRow.appendChild(tbtn("保存升档组", "", function () {
+      var r = readUpscale(upsC);
+      if (r.err) { toast(r.err, true); return; }
+      postJson("/openai/endpoint/update", { id: ep.id, upscale: r.groups }, "已保存端点 #" + ep.id + " 升档组");
+    }));
+    btnRow.appendChild(tbtn("清空全部", "danger", function () {
+      postJson("/openai/endpoint/update", { id: ep.id, upscale: null }, "已清空端点 #" + ep.id + " 升档组");
+    }));
+    d.appendChild(btnRow);
+    return d;
+  }
+
+  /* ---------- 路由编辑抽屉（route/update：改名 + 整池替换，可一体） ---------- */
+  function rtDrawer(name, targets) {
+    var d = el("div", "edit");
+    d.appendChild(el("div", "e-title", "编辑路由「" + name + "」（改名与整池替换一次提交）"));
+    var nmIn = el("input", "ctl");
+    nmIn.value = name; nmIn.maxLength = 128;
+    nmIn.placeholder = "新路由名（与原名为同则不改名）";
+    nmIn.autocomplete = "off"; nmIn.spellcheck = false;
+    var nmRow = el("div", "mrow");
+    nmRow.appendChild(el("span", "gt", "改名为"));
+    nmRow.appendChild(nmIn);
+    d.appendChild(nmRow);
+    d.appendChild(el("div", "e-title", "目标池（保存 = 整池替换；按序尝试）"));
+    var pool = el("div", "list");
+    var after = function () { syncRows(pool); };
+    for (var i = 0; i < targets.length; i++) pool.appendChild(memberRow(targets[i].endpoint, targets[i].model, true, after));
+    syncRows(pool);
+    d.appendChild(pool);
+    var btnRow = el("div", "mrow");
+    btnRow.appendChild(tbtn("+ 目标", "ghost", function () {
+      pool.appendChild(memberRow("", "", true, after)); after();
+    }));
+    btnRow.appendChild(tbtn("保存", "", function () {
+      var body = { route: name };
+      var nm = nmIn.value.trim();
+      if (nm && nm !== name) body.new_name = nm;
+      var r = readTargets(pool);
+      if (r.err) { toast(r.err, true); return; }
+      if (!r.targets.length) { toast("路由至少需要 1 个目标", true); return; }
+      if (JSON.stringify(r.targets) !== JSON.stringify(targets)) body.targets = r.targets;
+      if (Object.keys(body).length < 2) { toast("无改动", false); return; }
+      postJson("/openai/route/update", body, "已更新路由「" + name + "」");
+    }));
+    d.appendChild(btnRow);
+    return d;
+  }
+
+  /* ---------- 全量渲染（初始加载与每次 CRUD 成功回包） ---------- */
   function renderConfig(view) {
     view = view || {};
     var eps = Array.isArray(view.endpoints) ? view.endpoints : [];
     var rts = (view.routes && typeof view.routes === "object") ? view.routes : {};
+    viewEps = eps;
+    loadBadges = {};
     var urlMap = {}, i;
+    for (i = 0; i < eps.length; i++) urlMap[String(eps[i].id)] = eps[i].url;
 
-    /* 端点列表 */
+    /* 端点卡：#id + loads 徽章 + url / 脱敏 key / 限额行 / 容灾指针 / 升档摘要 + 抽屉 */
     epList.replaceChildren();
     if (!eps.length) epList.appendChild(el("p", "empty", "暂无上游端点——用下方表单添加第一个。"));
     for (i = 0; i < eps.length; i++) {
       (function (ep) {
-        urlMap[ep.id] = ep.url;
         var row = el("div", "row"), col = el("div", "rowcol"), head = el("div", "rowhead");
         head.appendChild(el("span", "idchip", "#" + String(ep.id)));
+        var badge = el("span", "load", "…");
+        badge.title = "在途/并发上限（仅升档探测受闸；超阈为如实显示；∞=不限）";
+        head.appendChild(badge);
+        loadBadges[String(ep.id)] = { el: badge, limit: Math.max(0, Number(ep.active_limit) || 0) };
         head.appendChild(el("span", "url", String(ep.url == null ? "" : ep.url)));
         col.appendChild(head);
         if (ep.apikey) col.appendChild(el("div", "masked", "key " + String(ep.apikey)));
-        var models = Array.isArray(ep.modelnames) ? ep.modelnames : [];
-        if (models.length) {
-          var mc = el("div", "chips");
-          for (var j = 0; j < models.length; j++) mc.appendChild(el("span", "mchip", String(models[j])));
-          col.appendChild(mc);
+        col.appendChild(el("div", "meta",
+          "并发上限 " + (Number(ep.active_limit) === 0 ? "∞（不限）" : String(ep.active_limit == null ? "-" : ep.active_limit)) +
+          " · 容灾跳数 " + String(ep.failover_hops == null ? "-" : ep.failover_hops)));
+        if (ep.failover && typeof ep.failover === "object") {
+          col.appendChild(el("div", "meta fo",
+            "容灾 →#" + String(ep.failover.endpoint) + "(" + String(ep.failover.model) + ")"));
         }
-        row.appendChild(col);
-        row.appendChild(iconBtn(TRASH, "删除端点 #" + String(ep.id), function () {
+        var ups = Array.isArray(ep.upscale) ? ep.upscale : [];
+        if (ups.length) {
+          var parts = [];
+          for (var j = 0; j < ups.length; j++) {
+            var ms = Array.isArray(ups[j]) ? ups[j] : [], seg = [];
+            for (var k = 0; k < ms.length; k++) seg.push("#" + String(ms[k].endpoint) + "(" + String(ms[k].model) + ")");
+            parts.push("组" + (j + 1) + " " + seg.join(" + "));
+          }
+          col.appendChild(el("div", "meta", "升档 " + parts.join(" ｜ ")));
+        }
+        var drawer = epDrawer(ep);
+        drawer.hidden = true;
+        col.appendChild(drawer);
+        var acts = el("div", "acts");
+        acts.appendChild(iconBtn("sm", "编辑端点 #" + String(ep.id), function () {
+          drawer.hidden = !drawer.hidden;
+        }, ICON_PEN));
+        acts.appendChild(iconBtn("danger sm", "删除端点 #" + String(ep.id), function () {
           postJson("/openai/endpoint/remove", { id: Number(ep.id) }, "已删除端点 #" + String(ep.id));
-        }));
+        }, TRASH));
+        row.appendChild(col);
+        row.appendChild(acts);
         epList.appendChild(row);
       })(eps[i]);
     }
 
-    /* 路由列表 */
+    /* 路由卡：名 → 有序池 #id(模型) chips + 抽屉（改名/换池） */
     rtList.replaceChildren();
     var names = Object.keys(rts).sort();
     if (!names.length) rtList.appendChild(el("p", "empty", "暂无模型路由——开放 /v1 请求前需先添加路由。"));
     for (i = 0; i < names.length; i++) {
       (function (name) {
         var rt = rts[name] || {};
+        var poolT = Array.isArray(rt.targets) ? rt.targets : [];
         var row = el("div", "row"), col = el("div", "rowcol"), head = el("div", "rowhead");
         head.appendChild(el("span", "rname", name));
         head.appendChild(el("span", "arrow", "→"));
-        head.appendChild(el("span", "idchip", "#" + String(rt.endpoint)));
-        head.appendChild(el("span", "modelname", String(rt.model == null ? "" : rt.model)));
         col.appendChild(head);
-        col.appendChild(el("div", "url", urlMap[rt.endpoint] || "（该端点已不在列表中）"));
-        row.appendChild(col);
-        row.appendChild(iconBtn(TRASH, "删除路由「" + name + "」", function () {
+        var chips = el("div", "tchips");
+        for (var j = 0; j < poolT.length; j++) {
+          if (j) chips.appendChild(el("span", "arrow", "›"));
+          var t = poolT[j] || {};
+          var chip = el("span", "mchip", "#" + String(t.endpoint) + "(" + String(t.model) + ")");
+          chip.title = urlMap[String(t.endpoint)] || "（该端点已不在列表中）";
+          chips.appendChild(chip);
+        }
+        if (!poolT.length) chips.appendChild(el("span", "meta", "（空池）"));
+        col.appendChild(chips);
+        var drawer = rtDrawer(name, poolT);
+        drawer.hidden = true;
+        col.appendChild(drawer);
+        var acts = el("div", "acts");
+        acts.appendChild(iconBtn("sm", "编辑路由「" + name + "」", function () {
+          drawer.hidden = !drawer.hidden;
+        }, ICON_PEN));
+        acts.appendChild(iconBtn("danger sm", "删除路由「" + name + "」", function () {
           postJson("/openai/route/remove", { name: name }, "已删除路由「" + name + "」");
-        }));
+        }, TRASH));
+        row.appendChild(col);
+        row.appendChild(acts);
         rtList.appendChild(row);
       })(names[i]);
     }
 
-    /* 端点下拉重建（尽量保留当前选择） */
-    var cur = epSel.value;
-    epSel.replaceChildren();
-    if (!eps.length) {
-      var o0 = el("option", null, "（暂无端点，请先添加）");
-      o0.value = ""; o0.disabled = true; o0.selected = true;
-      epSel.appendChild(o0);
-    }
-    for (i = 0; i < eps.length; i++) {
-      epSel.appendChild(el("option", null, "#" + String(eps[i].id) + " " + String(eps[i].url == null ? "" : eps[i].url))).value = String(eps[i].id);
-    }
-    for (i = 0; i < eps.length; i++) {
-      if (String(eps[i].id) === cur) { epSel.value = cur; break; }
-    }
+    updateBadges(lastLoads);   /* 徽章重建后立即回填最新在途读数 */
+    refreshAllEpSelects();     /* 表单区遗留下拉的端点选项同步 */
   }
 
   /* ---------- POST 通用：成功 200 回最新脱敏视图 → 重渲染 + 轻提示；
@@ -925,6 +1367,7 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
     }).then(function (r) {
       return r.json().catch(function () { return null; }).then(function (j) { return { r: r, j: j }; });
     }).then(function (res) {
+      if (res.r.status === 401) { markAuthExpired(); return false; } /* 会话过期：常驻横幅，不刷屏 */
       if (res.r.ok) { renderConfig(res.j); toast(okMsg, false); return true; }
       toast(errMsgOf(res.r, res.j), true);
       return false;
@@ -935,66 +1378,112 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
   }
 
   /* ---------- 表单：添加端点 ---------- */
+  /* ---------- 会话过期（fetch 401 JSON）：常驻横幅 + 停轮询，一次性不刷屏 ---------- */
+  var authExpired = false, pollTimer = 0;
+  function markAuthExpired() {
+    if (authExpired) return;
+    authExpired = true;
+    if (pollTimer) clearInterval(pollTimer);
+    $("authBan").hidden = false;
+    chip.classList.add("bad");
+    chipText.textContent = "会话已过期";
+  }
+
+  /* ---------- 表单：添加端点（v2 全字段；可选项缺省走服务端默认） ---------- */
   var epForm = $("epForm"), epErr = $("epErr"), epErrText = $("epErrText");
-  var fUrl = $("fUrl"), fKey = $("fKey"), fMd = $("fMd");
+  var fUrl = $("fUrl"), fKey = $("fKey"), fAL = $("fAL"), fFH = $("fFH");
+  var epUps = $("epUps"), rtPool = $("rtPool");
   $("keyEye").addEventListener("click", function () {
     var k = $("epKey"), shown = k.type === "password";
     k.type = shown ? "text" : "password";
     $("keyEye").classList.toggle("shown", shown);
   });
+  $("epUpsAdd").addEventListener("click", function () {
+    epUps.appendChild(upGroup(epUps, [])); renumberGroups(epUps);
+  });
   epForm.addEventListener("submit", function (ev) {
     ev.preventDefault();
     epErr.classList.remove("on"); epErrText.textContent = "";
-    fUrl.classList.remove("bad"); fKey.classList.remove("bad"); fMd.classList.remove("bad");
+    fUrl.classList.remove("bad"); fKey.classList.remove("bad");
+    fAL.classList.remove("bad"); fFH.classList.remove("bad");
     var url = $("epUrl").value.trim(), key = $("epKey").value.trim();
     function bad(f, msg) { f.classList.add("bad"); epErrText.textContent = msg; epErr.classList.add("on"); }
     if (!url) { bad(fUrl, "请输入上游 URL"); return; }
     if (!/^https?:\/\//i.test(url)) { bad(fUrl, "URL 需以 http:// 或 https:// 开头"); return; }
     var body = { url: url, apikey: key };
-    var mds = $("epMd").value.split(/[,，、]+/).map(function (s) { return s.trim(); }).filter(Boolean);
-    if (mds.length) body.modelnames = mds;
+    var al = $("epAL").value.trim();
+    if (al !== "") {
+      var a = Number(al);
+      if (!isFinite(a) || a < 0 || Math.floor(a) !== a) { bad(fAL, "并发上限须为 ≥0 整数"); return; }
+      body.active_limit = a;
+    }
+    var fh = $("epFH").value.trim();
+    if (fh !== "") {
+      var h = Number(fh);
+      if (!isFinite(h) || h < 1 || h > 16 || Math.floor(h) !== h) { bad(fFH, "容灾跳数须为 1–16 整数"); return; }
+      body.failover_hops = h;
+    }
+    var foEp = $("epFoEp").value, foMd = $("epFoModel").value.trim();
+    if (foEp) {
+      if (!foMd) { toast("容灾跳转需填写模型名", true); return; }
+      body.failover = { endpoint: Number(foEp), model: foMd };
+    } else if (foMd) {
+      toast("已填容灾模型名但未选择目标端点", true); return;
+    }
+    var r = readUpscale(epUps);
+    if (r.err) { toast(r.err, true); return; }
+    if (r.groups.length) body.upscale = r.groups;
     var btn = $("epBtn");
     btn.disabled = true;
     postJson("/openai/endpoint/add", body, "已添加端点").then(function (ok) {
       btn.disabled = false;
-      if (ok) { epForm.reset(); }
+      if (ok) { epForm.reset(); epUps.replaceChildren(); }
     });
   });
 
-  /* ---------- 表单：添加路由 ---------- */
+  /* ---------- 表单：添加路由（名 + 动态目标池行，≥1） ---------- */
   var rtForm = $("rtForm"), rtErr = $("rtErr"), rtErrText = $("rtErrText");
-  var fRtName = $("fRtName"), fRtEp = $("fRtEp"), fRtModel = $("fRtModel");
+  var fRtName = $("fRtName");
+  function addPoolRow() {
+    rtPool.appendChild(memberRow("", "", true, function () { syncRows(rtPool); }));
+    syncRows(rtPool);
+  }
+  $("rtPoolAdd").addEventListener("click", addPoolRow);
   rtForm.addEventListener("submit", function (ev) {
     ev.preventDefault();
     rtErr.classList.remove("on"); rtErrText.textContent = "";
-    fRtName.classList.remove("bad"); fRtEp.classList.remove("bad"); fRtModel.classList.remove("bad");
-    var name = $("rtName").value.trim(), model = $("rtModel").value.trim(), epId = epSel.value;
-    function bad(f, msg) { f.classList.add("bad"); rtErrText.textContent = msg; rtErr.classList.add("on"); }
-    if (!name) { bad(fRtName, "请输入路由名"); return; }
-    if (!epId) { bad(fRtEp, "请先添加上游端点"); return; }
-    if (!model) { bad(fRtModel, "请输入真实模型名"); return; }
+    fRtName.classList.remove("bad");
+    var name = $("rtName").value.trim();
+    if (!name) { fRtName.classList.add("bad"); rtErrText.textContent = "请输入路由名"; rtErr.classList.add("on"); return; }
+    var r = readTargets(rtPool);
+    if (r.err) { toast(r.err, true); return; }
+    if (!r.targets.length) { toast("请至少添加 1 个目标", true); return; }
     var btn = $("rtBtn");
     btn.disabled = true;
-    postJson("/openai/route/add", { name: name, endpoint: Number(epId), model: model }, "已添加路由「" + name + "」").then(function (ok) {
+    postJson("/openai/route/add", { route: name, targets: r.targets }, "已添加路由「" + name + "」").then(function (ok) {
       btn.disabled = false;
-      if (ok) { rtForm.reset(); }
+      if (ok) { rtForm.reset(); rtPool.replaceChildren(); addPoolRow(); }
     });
   });
 
-  /* ---------- 装配：初始配置 + 1s 轮询 ---------- */
+  /* ---------- 装配：初始配置 + 1s 轮询 + 会话过期处理 ---------- */
+  markEpSelect($("epFoEp"), "（不设）");
+  fillEpSelect($("epFoEp"), "（不设）", "");
+  addPoolRow(); /* 路由表单默认一行目标 */
   renderConfig(null);
   drawChart(); /* 先落「暂无流量」空态 */
   fetch("/openai", { credentials: "same-origin" }).then(function (r) {
+    if (r.status === 401) { markAuthExpired(); return null; }
     if (!r.ok) throw new Error("HTTP " + r.status);
     return r.json();
   }).then(function (v) {
-    renderConfig(v);
+    if (v) renderConfig(v);
   }, function () {
     epList.replaceChildren(el("p", "empty", "配置加载失败：无法读取 /openai，请刷新重试。"));
     rtList.replaceChildren();
   });
   poll();
-  setInterval(poll, 1000);
+  pollTimer = setInterval(poll, 1000);
   window.addEventListener("resize", drawChart);
 })();
 </script>
