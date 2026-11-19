@@ -2,6 +2,10 @@
 //!
 //! 钉死接口与语义见 `.omo/plans/openai-pool-upscale.md`（Must-have「存储 v2」条 +
 //! 决议账 `.omo/drafts/openai-pool-upscale.md`，执行指令 1/8 必守）。要点（语义即法律）：
+//! - 配置文件路径：默认 `project_dir()/openai.json`；环境变量 `ATLAS_OPENAI_CONFIG`
+//!   **单独覆盖**此一路径（[`config_path`]；值原样采用，不展开 `~`，其余子系统路径不受影响）。
+//!   无迁移逻辑——文件搬迁由用户自行为，新路径缺档 = 空表 + warn（走既有 fail-soft 同路）。
+//!   CLI 面待 main.rs 用户域收敛后追加，当前仅环境变量入口。
 //! - 文件形（v2，破坏性变更，**不迁移**）：
 //!   `{"version":2,"endpoints":[{id,url,apikey,active_limit,failover_hops,failover:Target|null,
 //!   upscale:[[Target..]..]}],"routes":{名:{"targets":[Target,..]}}}`，
@@ -218,6 +222,32 @@ fn check_upscale(groups: &[Vec<RouteTarget>], has: impl Fn(u32) -> bool) -> Resu
     Ok(())
 }
 
+/// openai 配置文件路径覆盖环境变量（仅此一路径，其余子系统位置不动）。
+pub const CONFIG_ENV: &str = "ATLAS_OPENAI_CONFIG";
+
+/// 配置路径决策的纯接缝（测试免 env 突变，edition 2024 `set_var` unsafe）：
+/// 覆盖值 `Some` 且非空 → **原样采用**（不展开 `~`），父目录 best-effort 创建
+/// （镜像 [`prelude::project_dir`] 语义，失败忽略）；`None`/空串 → 视为未设，
+/// 回落 `project_dir()/openai.json`（与历史默认行为字节一致）。
+fn resolve_config_path(override_env: Option<&std::ffi::OsStr>) -> PathBuf {
+    match override_env {
+        Some(v) if !v.is_empty() => {
+            let path = PathBuf::from(v);
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir).ok();
+            }
+            path
+        }
+        _ => prelude::project_dir().join("openai.json"),
+    }
+}
+
+/// 当前 openai 配置文件路径：[`CONFIG_ENV`] 环境变量覆盖，否则默认位置
+/// `project_dir()/openai.json`。store 的 save/load_from 仍走持有路径，不受影响。
+pub fn config_path() -> PathBuf {
+    resolve_config_path(std::env::var_os(CONFIG_ENV).as_deref())
+}
+
 /// openai 配置注册表：端点 + 路由池 + openai.json v2 持久化（无锁，外层 RwLock 属装配）。
 pub struct OpenaiStore {
     path: PathBuf,
@@ -394,9 +424,21 @@ impl OpenaiStore {
         st
     }
 
-    /// 默认位置加载：`load_from(project_dir()/openai.json)`。
+    /// 默认位置加载：`load_from(config_path())` —— `ATLAS_OPENAI_CONFIG` 单独覆盖，
+    /// 否则 `project_dir()/openai.json`；启动 info 一行落点与来源。
     pub fn load_default() -> Self {
-        Self::load_from(prelude::project_dir().join("openai.json"))
+        let env = std::env::var_os(CONFIG_ENV);
+        let path = resolve_config_path(env.as_deref());
+        log::info!(
+            "[openai] 配置文件: {} ({})",
+            path.display(),
+            if env.as_deref().is_some_and(|v| !v.is_empty()) {
+                "覆盖"
+            } else {
+                "默认"
+            }
+        );
+        Self::load_from(path)
     }
 
     fn has_endpoint(&self, id: u32) -> bool {
@@ -745,6 +787,39 @@ mod tests {
     /// v2 合法端点条目片段（缺省字段全默认形）。
     fn ep(id: u32, url: &str) -> String {
         format!(r#"{{"id":{id},"url":"{url}","apikey":"kkkkkkkkkk"}}"#)
+    }
+
+    #[test]
+    fn 配置路径_未设覆盖回落默认位置() {
+        assert_eq!(
+            resolve_config_path(None),
+            prelude::project_dir().join("openai.json"),
+            "未设覆盖时须与历史默认位置逐字节一致"
+        );
+    }
+
+    #[test]
+    fn 配置路径_覆盖原样采用且父目录尽力创建() {
+        // 路径收在项目目录内（selftest 域），跑完清目录零残留。
+        let dir = prelude::project_dir().join("openai_selftest_dir_envcfg");
+        let path = dir.join("cfg.json");
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            resolve_config_path(Some(path.as_os_str())),
+            path,
+            "覆盖路径须原样采用（不展开、不改写）"
+        );
+        assert!(dir.exists(), "覆盖路径的父目录须 best-effort 创建");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn 配置路径_空串覆盖视作未设() {
+        assert_eq!(
+            resolve_config_path(Some(std::ffi::OsStr::new(""))),
+            prelude::project_dir().join("openai.json"),
+            "空串 env 须回落默认位置"
+        );
     }
 
     #[test]
