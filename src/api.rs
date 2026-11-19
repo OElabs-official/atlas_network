@@ -24,20 +24,25 @@
 //! | `/v1/completions` ★       | POST   | 同上（上游路径尾 = `completions`） |
 //! | `/v1/embeddings` ★        | POST   | 同上（上游路径尾 = `embeddings`） |
 //! | `/openai`                 | GET    | 无请求体 → 200 脱敏 v2 视图 `{"endpoints":[{id,url,apikey,active_limit,failover_hops,failover,upscale}],"routes":{名:{"targets":[..]}}}`（降级同形空态） |
-//! | `/openai/endpoint/add`    | POST   | `{"url","apikey"}`（v2 新字段全走默认）→ 200 脱敏快照 / 400 / 503（OpenAI 壳；Bytes 手解码，非 JSON 对象亦 400 中文壳） |
+//! | `/openai/endpoint/add`    | POST   | v2 `{"url","apikey","active_limit"?,"failover_hops"?,"failover"?:{endpoint,model}|null,"upscale"?:[[{endpoint,model}]]}`（可选缺/null=默认；形错=400）→ 200 脱敏快照 / 400 / 503（OpenAI 壳；Bytes 手解码，非 JSON 对象亦 400 中文壳） |
+//! | `/openai/endpoint/update` | POST   | `{"id","active_limit"?,"failover_hops"?,"upscale"?(null=清空),"failover"?(null=清除)}`（缺=不改；url/apikey 不可改，删除重加为已知限制）→ 200 脱敏快照 / 400 / 404 / 503 |
 //! | `/openai/endpoint/remove` | POST   | `{"id":u32}` → 200 脱敏快照 / 400 被引用（列全部引用方）/ 404 不存在 / 503 |
-//! | `/openai/route/add`       | POST   | `{"name","targets":[{"endpoint":u32,"model":str}]}`（整池 ≥1）→ 200 脱敏快照 / 400（含 v1 旧形无 targets）/ 404 / 503 |
+//! | `/openai/route/add`       | POST   | v2 `{"route"|"name","targets":[{"endpoint":u32,"model":str}]}`（整池 ≥1）→ 200 脱敏快照 / 400（含 v1 旧形无 targets）/ 404 / 503 |
+//! | `/openai/route/update`    | POST   | `{"route","new_name"?,"targets"?}`（改名 + 整池替换；皆缺=空补丁成功）→ 200 脱敏快照 / 400（重名/空池/形错）/ 404（路由或端点不存在）/ 503 |
 //! | `/openai/route/remove`    | POST   | `{"name":str}` → 200 脱敏快照 / 404 / 503 |
-//! | `/openai/metrics`         | GET    | 无请求体 → 200 `{totals, window, slots[60]}`（恒 200，含降级态） |
+//! | `/openai/metrics`         | GET    | 无请求体 → 200 `{totals, window, slots[60], loads:{"<端点id>":u64}, now:u64(ms)}`（totals 含 upscale/failover/fallback 计数；loads 每端点在途实时数；恒 200，含降级态=loads 空对象） |
 //! | `/v1/models`              | GET    | 无请求体 → 200 `{"object":"list","data":[..]}`（routes 键合成，不转发） |
+//! | `/dashboard/ai.html`      | GET    | 无请求体 → 200 内嵌 AI 仪表板页（`resources/ai.html` include_str!；`text/html` + no-store；受 cookie 门管辖不豁免） |
 //! | `/v1/{_tail}*` ★          | ANY    | catch-all：以上未命中的 /v1 任意路径 → 404 OpenAI 中文壳 |
 //!
 //! **认证门控**（auth.json `auth.enabled=true` 且 `gate.api=true` 时生效）：
 //! main.rs 单一 `from_fn` 中间件对**本表除 `/login`、`/logout`、`/v1` 前缀外的
-//! 全部路由**做 cookie 会话校验——未认证 HTML GET → 303 `/login?next=…`、
-//! 其余 → 401 `{"error":"unauthorized"}`；`/v1` 面豁免 cookie 门，改由
+//! 全部路由**（含 `/dashboard/ai.html`）做 cookie 会话校验——未认证 HTML GET
+//! （`Accept: text/html`）→ 303 `/login?next=…`、其余 → 401
+//! `{"error":"unauthorized"}`；`/v1` 面豁免 cookie 门，改由
 //! `auth::relay_authorize` 自查 `Authorization: Bearer`（下一装配包接线 relay.rs）。
 
+use ntex::http::header;
 use ntex::util::Bytes;
 use ntex::web;
 use serde::{Deserialize, Serialize};
@@ -202,18 +207,27 @@ pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
     // catch-all 必须最后注册。T4 的 GET /v1/models 与控制面路由插在两条注册之间
     //（精确路径必须在 catch-all `/v1/{_tail:.*}` 之上，防吞）。
     crate::openai_proxy::relay::config_relay_routes(cfg);
-    // ── openai 控制面六端点 + GET /v1/models（T4）：全部精确路径，必须注册在
-    // catch-all `/v1/{_tail}*` 之上（ntex 同特异度按注册顺序裁决，防吞）。──
+    // ── openai 控制面八端点 + GET /v1/models（T4/T3-v2）+ AI 仪表板页面路由：
+    // 全部精确路径，必须注册在 catch-all `/v1/{_tail}*` 之上（ntex 同特异度按
+    // 注册顺序裁决，防吞）。──
     cfg.route("/openai", web::get().to_with_state(openai_view));
     cfg.route("/openai/endpoint/add", web::post().to_with_state(openai_endpoint_add));
+    cfg.route(
+        "/openai/endpoint/update",
+        web::post().to_with_state(openai_endpoint_update),
+    );
     cfg.route(
         "/openai/endpoint/remove",
         web::post().to_with_state(openai_endpoint_remove),
     );
     cfg.route("/openai/route/add", web::post().to_with_state(openai_route_add));
+    cfg.route("/openai/route/update", web::post().to_with_state(openai_route_update));
     cfg.route("/openai/route/remove", web::post().to_with_state(openai_route_remove));
     cfg.route("/openai/metrics", web::get().to_with_state(openai_metrics));
     cfg.route("/v1/models", web::get().to_with_state(openai_models));
+    // AI 仪表板页（不收 AppState，走常规 extractor，同 login 门户先例；受 App 上
+    // 挂的 cookie 门管辖，allowlist 之外不豁免）。
+    cfg.route("/dashboard/ai.html", web::get().to(dashboard_ai));
     crate::openai_proxy::relay::config_unknown_tail(cfg);
 }
 
@@ -283,6 +297,73 @@ fn oai_unavailable() -> web::HttpResponse {
     )
 }
 
+/// Target 形手解码：`{"endpoint":u32,"model":str}`；任一件形错 → None
+/// （调用方出 400 中文壳）。v1 平铺/标量形（如 `failover:3`）天然落此路。
+fn oai_target_of(v: &Value) -> Option<RouteTarget> {
+    let endpoint = v
+        .get("endpoint")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())?;
+    let model = v.get("model").and_then(Value::as_str)?;
+    Some(RouteTarget { endpoint, model: model.to_owned() })
+}
+
+/// 升档组数组 `[[Target]]` 手解码（整形或 None；内层任一元素形错 → None）。
+fn oai_upscale_groups(v: &Value) -> Option<Vec<Vec<RouteTarget>>> {
+    let groups = v.as_array()?;
+    let mut out = Vec::with_capacity(groups.len());
+    for g in groups {
+        let items = g.as_array()?;
+        let mut group = Vec::with_capacity(items.len());
+        for it in items {
+            group.push(oai_target_of(it)?);
+        }
+        out.push(group);
+    }
+    Some(out)
+}
+
+/// 可选 u32 字段解码：缺键/null → `Ok(None)`（store 落默认）；非整数或超 u32 域
+/// → `Err(中文)`（调用方 oai_err 400）。
+fn oai_opt_u32(doc: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u32>, String> {
+    match doc.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{key} 须为 0..=4294967295 整数（非法）")),
+    }
+}
+
+/// 路由名字段取用：v2 键 `route`，兼容 v1/T4 键 `name`（route 优先）；
+/// 两键皆缺或非字符串 → None（调用方 400）。
+fn oai_route_name(doc: &serde_json::Map<String, Value>) -> Option<&str> {
+    doc.get("route")
+        .or(doc.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// `targets` 数组手解码（元素经 [`oai_target_of`]；任一形错 → Err 中文）。
+fn oai_targets_of(arr: &Value) -> Result<Vec<RouteTarget>, String> {
+    let mut targets = Vec::new();
+    if let Value::Array(items) = arr {
+        for item in items {
+            match oai_target_of(item) {
+                Some(t) => targets.push(t),
+                None => {
+                    return Err(
+                        "路由 targets 元素须为 {\"endpoint\":整数,\"model\":字符串}（非法）"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
 /// 脱敏配置视图 200；openai=None 降级态回同形空视图（镜像 proxies let-else 先例）。
 async fn openai_view_json(state: &AppState) -> web::HttpResponse {
     let Some(store) = &state.openai else {
@@ -306,13 +387,18 @@ async fn openai_view(state: &AppState, _request_state: ()) -> web::HttpResponse 
     openai_view_json(state).await
 }
 
-/// POST `/openai/endpoint/add` — 功能：登记上游端点（id = max(id)+1 推导分配、
-/// 落盘，回显恒脱敏）；v2 新字段（active_limit/failover_hops/upscale/failover）
-/// 全走默认，改值走 endpoint/update（Todo 3 接线）。
-/// 请求：`{"url":str,"apikey":str}`（Bytes 手解码；未知字段宽容）。
+/// POST `/openai/endpoint/add` — 功能：登记上游端点（v2 全字段；id = max(id)+1
+/// 推导分配、落盘，回显恒脱敏）。可选字段缺键/null = store 默认
+/// （active_limit=3 / failover_hops=4 / upscale=[] / failover=null）；
+/// 出现但形错（v1 平铺、`failover:3` 标量、`upscale:"x"` 等）→ 400，不静默吞。
+/// 请求：`{"url":str,"apikey":str,"active_limit"?:u32,"failover_hops"?:u32,
+/// "failover"?:{"endpoint":u32,"model":str}|null,"upscale"?:[[{endpoint,model}]]}`
+/// （Bytes 手解码；未知字段宽容）。
 /// 响应：200 脱敏快照（同 GET /openai 形）；
-/// 400 OpenAI 中文壳（body 非 JSON 对象 / url、apikey 缺型 / URL 须 http(s):// 前缀 /
-/// apikey 非空、含头值非法控制字符拒存 F2 V-1，code=invalid_json|invalid_request）；
+/// 400 OpenAI 中文壳（body 非 JSON 对象 / url、apikey 缺型 / 可选字段形错 /
+/// URL 须 http(s):// 前缀 / apikey 非空、含头值非法控制字符拒存 F2 V-1 /
+/// failover_hops 越界 / 引用端点校验前形错，code=invalid_json|invalid_request）；
+/// 404 壳（failover/upscale 成员引用不存在端点，「端点 N 不存在」）；
 /// 降级 503 壳（type=api_error、code=proxy_unavailable、message「AI 代理面不可用（503）」）。
 async fn openai_endpoint_add(
     state: &AppState,
@@ -331,7 +417,119 @@ async fn openai_endpoint_add(
     let Some(apikey) = doc.get("apikey").and_then(Value::as_str) else {
         return oai_err("端点 apikey 字段缺失（须为字符串，非法）".to_string());
     };
-    let result = { store.write().await.endpoint_add(url, apikey) };
+    let (Ok(active_limit), Ok(failover_hops)) = (
+        oai_opt_u32(&doc, "active_limit"),
+        oai_opt_u32(&doc, "failover_hops"),
+    ) else {
+        return oai_err("active_limit/failover_hops 须为 0..=4294967295 整数（非法）".to_string());
+    };
+    // 可选指针/组：缺/null = 默认；出现但形错 → 400（v1 标量形 failover 由此拦下）。
+    let failover = match doc.get("failover") {
+        None | Some(Value::Null) => None,
+        Some(v) => match oai_target_of(v) {
+            Some(t) => Some(t),
+            None => {
+                return oai_err(
+                    "端点 failover 字段须为 {\"endpoint\":整数,\"model\":字符串} 或 null（非法）"
+                        .to_string(),
+                );
+            }
+        },
+    };
+    let upscale = match doc.get("upscale") {
+        None | Some(Value::Null) => None,
+        Some(v) => match oai_upscale_groups(v) {
+            Some(g) => Some(g),
+            None => {
+                return oai_err(
+                    "端点 upscale 字段须为 [[{\"endpoint\":整数,\"model\":字符串}]] 或 null（非法）"
+                        .to_string(),
+                );
+            }
+        },
+    };
+    let result = {
+        store
+            .write()
+            .await
+            .endpoint_add_full(url, apikey, active_limit, failover_hops, failover, upscale)
+    };
+    match result {
+        Ok(_) => openai_view_json(state).await,
+        Err(msg) => oai_err(msg),
+    }
+}
+
+/// POST `/openai/endpoint/update` — 功能：补丁端点（url/apikey 不可改，删除重加为
+/// 已知限制）。patch 语义：**缺键 = 不改**；`failover:null` = 清除指针；
+/// `upscale:null` = 清空全部升档组；`active_limit`/`failover_hops` 形错由 API 出
+/// 400、越界由 store 出 400（「非法」分流，条目保留 = store 语义 API 只转发）。
+/// 请求：`{"id":u32,"active_limit"?:u32,"failover_hops"?:u32,
+/// "failover"?:{endpoint,model}|null,"upscale"?:[[{endpoint,model}]]|null}`。
+/// 响应：200 脱敏快照（同 GET /openai 形）；
+/// 400 壳（body 非对象 / id 缺型 / 可选字段形错 / hops 越界 / 空模型，
+/// code=invalid_request）；
+/// 404 壳（「端点不存在」/ 指针与成员悬空「端点 N 不存在」，code=not_found）；
+/// 降级 503 壳（code=proxy_unavailable）。
+async fn openai_endpoint_update(
+    state: &AppState,
+    _request_state: (),
+    body: Bytes,
+) -> web::HttpResponse {
+    let Some(store) = &state.openai else {
+        return oai_unavailable();
+    };
+    let Some(doc) = oai_body_obj(&body) else {
+        return oai_bad_json();
+    };
+    let Some(id) = doc
+        .get("id")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return oai_err("端点 id 字段缺失或越界（须为 u32，非法）".to_string());
+    };
+    let (Ok(active_limit), Ok(failover_hops)) = (
+        oai_opt_u32(&doc, "active_limit"),
+        oai_opt_u32(&doc, "failover_hops"),
+    ) else {
+        return oai_err("active_limit/failover_hops 须为 0..=4294967295 整数（非法）".to_string());
+    };
+    // failover 三态：缺 = 不改（None）；null = 清除（Some(None)）；对象 = 重指。
+    let failover = match doc.get("failover") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => match oai_target_of(v) {
+            Some(t) => Some(Some(t)),
+            None => {
+                return oai_err(
+                    "端点 failover 字段须为 {\"endpoint\":整数,\"model\":字符串} 或 null（非法）"
+                        .to_string(),
+                );
+            }
+        },
+    };
+    // upscale 三态：缺 = 不改；null/[] = 清空；数组 = 整组替换。
+    let upscale = match doc.get("upscale") {
+        None => None,
+        Some(Value::Null) => Some(Vec::new()),
+        Some(v) => match oai_upscale_groups(v) {
+            Some(g) => Some(g),
+            None => {
+                return oai_err(
+                    "端点 upscale 字段须为 [[{\"endpoint\":整数,\"model\":字符串}]] 或 null（非法）"
+                        .to_string(),
+                );
+            }
+        },
+    };
+    let patch = crate::openai_proxy::EndpointPatch {
+        active_limit,
+        failover_hops,
+        upscale,
+        failover,
+    };
+    let result = { store.write().await.endpoint_update(id, &patch) };
     match result {
         Ok(_) => openai_view_json(state).await,
         Err(msg) => oai_err(msg),
@@ -372,8 +570,8 @@ async fn openai_endpoint_remove(
 }
 
 /// POST `/openai/route/add` — 功能：登记路由（v2 整池：路由名 → 有序目标池）。
-/// 请求：`{"name":str,"targets":[{"endpoint":u32,"model":str}]}`（池 ≥1；
-/// v1 旧形无 targets → 空池 400 中文壳）。
+/// 请求：`{"route":str,"targets":[{"endpoint":u32,"model":str}]}`（池 ≥1；
+/// v1/T4 键名 `name` 兼容，`route` 优先；v1 旧形无 targets → 空池 400 中文壳）。
 /// 响应：200 脱敏快照（同 GET /openai 形）；
 /// 400 壳（重名「路由 X 已存在」/ 空池「非法」/ targets 元素形错，code=invalid_request）；
 /// 404 壳（「端点 N 不存在」，code=not_found）；
@@ -389,33 +587,64 @@ async fn openai_route_add(
     let Some(doc) = oai_body_obj(&body) else {
         return oai_bad_json();
     };
-    let Some(name) = doc.get("name").and_then(Value::as_str) else {
-        return oai_err("路由名字段缺失（须为字符串，非法）".to_string());
+    let Some(name) = oai_route_name(&doc) else {
+        return oai_err("路由名字段缺失（route/name，须为非空字符串，非法）".to_string());
     };
     // targets 缺失/null/非数组 → 空 vector，由 store 空池校验统一拒（400「非法」壳）。
-    let mut targets: Vec<RouteTarget> = Vec::new();
-    if let Some(Value::Array(arr)) = doc.get("targets") {
-        for item in arr {
-            let endpoint = item
-                .get("endpoint")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok());
-            let model = item.get("model").and_then(Value::as_str);
-            match (endpoint, model) {
-                (Some(endpoint), Some(model)) => {
-                    targets.push(RouteTarget { endpoint, model: model.to_owned() });
-                }
-                _ => {
-                    return oai_err(
-                        "路由 targets 元素须为 {\"endpoint\":整数,\"model\":字符串}（非法）".to_string(),
-                    );
-                }
-            }
-        }
-    }
+    let targets = match doc.get("targets") {
+        Some(v) => match oai_targets_of(v) {
+            Ok(t) => t,
+            Err(msg) => return oai_err(msg),
+        },
+        None => Vec::new(),
+    };
     let result = { store.write().await.route_add(name, targets) };
     match result {
         Ok(_) => openai_view_json(state).await,
+        Err(msg) => oai_err(msg),
+    }
+}
+
+/// POST `/openai/route/update` — 功能：改名 + 整池替换（store
+/// [`route_update`](crate::openai_proxy::OpenaiStore::route_update)：remove+insert
+/// 同一写锁内完成）。`new_name`/`targets` 皆缺 = 空补丁成功 200（不改不动盘语义由
+/// store 保证）；两操作可单发可一体。
+/// 请求：`{"route":str(或 name),"new_name"?:str,"targets"?:[{endpoint,model}]}`。
+/// 响应：200 脱敏快照（改名后视图含新键）；
+/// 400 壳（重名「已存在」/ 空池「非法」/ targets 元素形错 / new_name 非字符串）；
+/// 404 壳（「路由 X 不存在」/ 成员「端点 N 不存在」）；
+/// 降级 503 壳（code=proxy_unavailable）。
+async fn openai_route_update(
+    state: &AppState,
+    _request_state: (),
+    body: Bytes,
+) -> web::HttpResponse {
+    let Some(store) = &state.openai else {
+        return oai_unavailable();
+    };
+    let Some(doc) = oai_body_obj(&body) else {
+        return oai_bad_json();
+    };
+    let Some(name) = oai_route_name(&doc) else {
+        return oai_err("路由名字段缺失（route/name，须为非空字符串，非法）".to_string());
+    };
+    let new_name = match doc.get("new_name") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s),
+            None => return oai_err("new_name 须为字符串（非法）".to_string()),
+        },
+    };
+    let targets = match doc.get("targets") {
+        None | Some(Value::Null) => None,
+        Some(v) => match oai_targets_of(v) {
+            Ok(t) => Some(t),
+            Err(msg) => return oai_err(msg),
+        },
+    };
+    let result = { store.write().await.route_update(name, new_name, targets) };
+    match result {
+        Ok(()) => openai_view_json(state).await,
         Err(msg) => oai_err(msg),
     }
 }
@@ -444,17 +673,56 @@ async fn openai_route_remove(
     openai_view_json(state).await
 }
 
-/// GET `/openai/metrics` — 功能：计量快照（`Metrics::snapshot()` 原样 JSON；
-/// 计量域 Arc 装配恒在，配置 None 也 200）。
+/// GET `/openai/metrics` — 功能：计量快照 + 每端点在途 loads 实时视图（api 层
+/// 合成，MetricsSnapshot 结构不动[指令 O6]：store 锁内只取端点 id 快照克隆，
+/// gauge 读数在锁外——原子量读与 store 锁正交）。
 /// 请求：无请求体、无 query。
-/// 响应：恒 200
-/// `{"totals":{"reqs","prompt_tokens","completion_tokens","total_tokens",
-/// "in_bytes","out_bytes","estimated_count"},`（均 u64，单调递增）
-/// `"window":{"reqs","tokens","bytes"},`（近 60s 非陈旧桶求和）
-/// `"slots":60 × {"epoch","age_secs","reqs","tokens","bytes"}`（环序，
-/// 陈旧桶 age ≥ 60s 计数报 0）}。
+/// 响应：恒 200 `{totals(含 upscale_count/failover_count/fallback_count 事件轴),
+/// window, slots[60], "loads":{"<端点id>":u64,…}, "now":u64(epoch-ms)}`；
+/// loads 键随端点建/删增减、值 = `LoadGauge::active(id)`（可超 active_limit，
+/// 基座/容灾/池强发不受闸）；降级态（openai=None）loads 为空对象。
 async fn openai_metrics(state: &AppState, _request_state: ()) -> web::HttpResponse {
-    web::HttpResponse::Ok().json(&state.openai_metrics.snapshot())
+    let ids: Vec<u32> = match &state.openai {
+        // 快照-克隆-放锁：只取 id 集，响应组装全在锁外。
+        Some(store) => {
+            let view = { store.read().await.view() };
+            view.endpoints.iter().map(|e| e.id).collect()
+        }
+        None => Vec::new(),
+    };
+    let mut loads = serde_json::Map::with_capacity(ids.len());
+    for id in ids {
+        loads.insert(
+            id.to_string(),
+            serde_json::json!(state.openai_loads.active(id)),
+        );
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut body = serde_json::to_value(state.openai_metrics.snapshot())
+        .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("loads".to_string(), Value::Object(loads));
+        obj.insert("now".to_string(), serde_json::json!(now));
+    }
+    web::HttpResponse::Ok().json(&body)
+}
+
+/// AI 中继仪表板页（编译期内嵌，单二进制哲学同 [`crate::auth::login_get`]；
+/// v2 配置区返工归 Todo 4，本路由只负责落位与投递，页面内容不动）。
+const AI_DASHBOARD: &str = include_str!("../resources/ai.html");
+
+/// GET `/dashboard/ai.html` — 功能：AI 中继仪表板页（内嵌单文件；受 App 上挂的
+/// cookie 门管辖，allowlist 之外不豁免——未认证 HTML GET 到不了本处理者）。
+/// 请求：无请求体；响应头镜像登录页（`auth/login.rs::login_get` 样板）。
+/// 响应：恒 200（门后）`text/html; charset=utf-8` + `Cache-Control: no-store`
+/// + 页面全文；未认证由门控中间件回 303÷401。
+async fn dashboard_ai(_req: web::HttpRequest) -> web::HttpResponse {
+    web::HttpResponse::Ok()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(AI_DASHBOARD)
 }
 
 /// GET `/v1/models` — 功能：以 routes 键合成 OpenAI models 列表（本地合成，
@@ -692,10 +960,14 @@ mod tests {
 
     /// 真服务面装配（openai 字段参数化）：裸 HTTP 环回，锁/路由/跨表预检全部走生产路径。
     /// `with_openai` = true 注入 Some(store)（绑定 selftest 目录下 openai.json）。
-    async fn serve_oai(
+    /// `gated` = true 挂与 main.rs 同形的门控中间件（合成 AuthCfg 过
+    /// `auth::gate_impl`，执行指令 2：gate_fn 读盘 OnceLock，测试机无 auth.json）；
+    /// 门态就绪探针改用 allowlist 的 GET /login（/proxy 会被门打成 401）。
+    async fn serve_full(
         tag: &str,
         port: u16,
         with_openai: bool,
+        gated: bool,
     ) -> (prelude::AppState, PathBuf, ntex::server::Server) {
         let dir = tmp(tag);
         let px = Proxies::new_with_path(dir.join("proxy.json"));
@@ -727,8 +999,12 @@ mod tests {
             openai_loads: crate::openai_proxy::pool::LoadGauge::new(),
         };
         let svc = st.clone();
+        if gated {
+            gated_ports().lock().expect("门禁端口表锁").insert(port);
+        }
         let handle = web::HttpServer::new(async move |_| {
             web::App::<prelude::AppState>::new()
+                .middleware(web::middleware::from_fn(test_gate_fn))
                 .configure(config_router)
                 .build_with::<()>(svc.clone())
         })
@@ -738,9 +1014,10 @@ mod tests {
         .expect("api 环回绑定")
         .run();
         // 就绪轮询：connect + 一次真实 GET 200 才算服务就绪（首连可能撞 backpressure）
+        let probe = if gated { "/login" } else { "/proxy" };
         loop {
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                if http(port, "GET", "/proxy", None).0 == 200 {
+                if http(port, "GET", probe, None).0 == 200 {
                     break;
                 }
             }
@@ -749,21 +1026,37 @@ mod tests {
         (st, dir, handle)
     }
 
-    /// 既有测试入口：openai 降级态（None = 控制面空形 200）。
-    async fn serve(tag: &str, port: u16) -> (prelude::AppState, PathBuf, ntex::server::Server) {
-        serve_oai(tag, port, false).await
+    /// 小工具：http 探针闭包形状收敛（仅端口 + 路径）。
+    fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+        http_hdr(port, method, path, body, &[])
     }
 
-    fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    fn http_hdr(
+        port: u16,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> (u16, String) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("连接 api");
         s.set_read_timeout(Some(std::time::Duration::from_millis(2000)))
             .expect("超时");
-        let req = match body {
+        let mut head = match body {
             Some(b) => format!(
-                "{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                 b.len()
             ),
-            None => format!("{method} {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+            None => {
+                format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n")
+            }
+        };
+        for (k, v) in extra {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let req = match body {
+            Some(b) => format!("{head}{b}"),
+            None => head,
         };
         s.write_all(req.as_bytes()).expect("发送");
         // 增量读至 EOF 或 2s 静默（ntex 可能 keep-alive 挂连接）
@@ -784,6 +1077,84 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         (status, raw)
+    }
+
+    /// 既有测试入口：openai 降级态（None = 控制面空形 200）。
+    async fn serve(tag: &str, port: u16) -> (prelude::AppState, PathBuf, ntex::server::Server) {
+        serve_full(tag, port, false, false).await
+    }
+
+    /// openai 注入态（门直通）。
+    async fn serve_oai(
+        tag: &str,
+        port: u16,
+        with_openai: bool,
+    ) -> (prelude::AppState, PathBuf, ntex::server::Server) {
+        serve_full(tag, port, with_openai, false).await
+    }
+
+    /// 门控变体（Todo 3 页面路由门测）：合成 AuthCfg.enabled=true 的门。
+    async fn serve_gated(
+        tag: &str,
+        port: u16,
+    ) -> (prelude::AppState, PathBuf, ntex::server::Server) {
+        serve_full(tag, port, false, true).await
+    }
+
+    /// 合成门配置（执行指令 2：gate_fn 读盘 OnceLock 不可注入，测试改走
+    /// pub(crate) gate_impl + 自建中间件；enabled=true、gate_api=true、无口令）。
+    fn gated_cfg() -> crate::auth::AuthCfg {
+        crate::auth::AuthCfg {
+            enabled: true,
+            user: "oem".to_string(),
+            phc: None,
+            gate_api: true,
+            ..Default::default()
+        }
+    }
+
+    /// 门态端口登记表（每测试独占端口，按端口键控零竞态）：middleware 形态
+    /// 全测试共用一条 App 链（App 的 WebStack 类型随 middleware 变化，if/else
+    /// 分支不同型不可归一），门只对本表登记的端口生效。
+    fn gated_ports() -> &'static std::sync::Mutex<std::collections::HashSet<u16>> {
+        static PORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
+            std::sync::OnceLock::new();
+        PORTS.get_or_init(Default::default)
+    }
+
+    /// main.rs `gate_fn` 同形中间件（allowlist 同三项，其余按合成配置过
+    /// `gate_impl`）：门态 303÷401 走生产判定函数，仅配置来源不同。非门态端口
+    /// 直通（等同 main.rs auth 未启用路径）。端口取自 Host  authority（http_hdr
+    /// 发送 `Host: 127.0.0.1:<port>`）。
+    async fn test_gate_fn<S>(
+        req: web::WebRequest,
+        next: web::middleware::Next<'_, S, prelude::AppState>,
+    ) -> Result<web::WebResponse, web::WebError<prelude::AppState, web::DefaultError>>
+    where
+        S: ntex::service::Service<prelude::AppState, web::WebRequest, Res = web::WebResponse>,
+        S::Error: web::WebResponseError<prelude::AppState, web::DefaultError>,
+    {
+        let gated = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| h.rsplit(':').next())
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| gated_ports().lock().expect("门禁端口表锁").contains(&p));
+        if !gated {
+            return next.call(req).await;
+        }
+        let path = req.path();
+        if path == "/login" || path == "/logout" || path.starts_with("/v1") {
+            return next.call(req).await;
+        }
+        let (http_req, payload, rstate) = req.into_parts();
+        let verdict = crate::auth::gate_impl(&gated_cfg(), &http_req, true);
+        let req = web::WebRequest::from_parts(http_req, payload, rstate);
+        match verdict {
+            Some(resp) => Ok(req.into_response(resp)),
+            None => next.call(req).await,
+        }
     }
 
     #[ntex::test]
@@ -1207,5 +1578,284 @@ mod tests {
         assert!(body.contains(r#""endpoints":[]"#), "拒存后表仍空: {body}");
         handle.stop(true).await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn openai_v2端点全字段补丁与指标loads与仪表板页() {
+        // Todo3 判据组：add 全字段 v2 / v1 failover:u32 旧形 400 / update 三态
+        // （null 清除、patch、404、形错、越界转发）/ metrics loads+now / ai.html 页。
+        let (_st, dir, handle) = serve_oai("oai_v2_ep", 18778, true).await;
+        const P: u16 = 18778;
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(r#"{"url":"http://base/","apikey":"kkkkkkkkkk"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        // add 全字段：自定义 limit/hops + failover 指针对象 + 两组升档。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(
+                r#"{"url":"https://hi/","apikey":"sk-abcdefghij1234567890","active_limit":7,
+                   "failover_hops":9,"failover":{"endpoint":1,"model":"fb"},
+                   "upscale":[[{"endpoint":1,"model":"pro"}],[{"endpoint":1,"model":"mini"}]]}"#,
+            ),
+        );
+        assert_eq!(code, 200, "v2 全字段 add: {body}");
+        assert!(body.contains(r#""active_limit":7"#), "limit 回显: {body}");
+        assert!(body.contains(r#""failover_hops":9"#), "hops 回显: {body}");
+        assert!(
+            body.contains(r#""failover":{"endpoint":1,"model":"fb"}"#),
+            "容灾指针 {{endpoint,model}} 对象形: {body}"
+        );
+        assert!(
+            body.contains(
+                r#""upscale":[[{"endpoint":1,"model":"pro"}],[{"endpoint":1,"model":"mini"}]]"#
+            ),
+            "升档组×成员回显: {body}"
+        );
+        assert!(!body.contains("sk-abcdefghij1234567890"), "回显脱敏: {body}");
+        // v1 旧形 failover:u32（标量指针）→ 400 中文 OpenAI 壳（不静默吞、不 500）。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/add",
+            Some(r#"{"url":"http://x/","apikey":"kkkkkkkkkk","failover":3}"#),
+        );
+        assert_eq!(code, 400, "v1 failover:u32 旧形须 400: {body}");
+        assert!(
+            body.contains(r#""error""#)
+                && body.contains(r#""type":"invalid_request_error""#)
+                && body.contains("failover")
+                && body.contains("非法"),
+            "400 壳点名 failover: {body}"
+        );
+        // update：failover:null 清除 + active_limit patch + upscale:null 清空（三态一体）。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/update",
+            Some(r#"{"id":2,"failover":null,"active_limit":0,"upscale":null}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""failover":null"#), "null 清除指针: {body}");
+        assert!(body.contains(r#""active_limit":0"#), "limit patch 生效: {body}");
+        assert!(body.contains(r#""upscale":[]"#), "upscale:null 清空: {body}");
+        // update 不存在端点 → 404 壳（not_found）。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/update",
+            Some(r#"{"id":99,"active_limit":1}"#),
+        );
+        assert_eq!(code, 404, "update 不存在须 404: {body}");
+        assert!(
+            body.contains("不存在") && body.contains(r#""code":"not_found""#),
+            "{body}"
+        );
+        // update 形错（failover 字符串）→ 400；越界 hops（store 出「非法」）→ 400 转发。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/update",
+            Some(r#"{"id":2,"failover":"x"}"#),
+        );
+        assert_eq!(code, 400, "{body}");
+        assert!(body.contains("非法"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/endpoint/update",
+            Some(r#"{"id":2,"failover_hops":99}"#),
+        );
+        assert_eq!(code, 400, "hops 越界走 store 400: {body}");
+        assert!(body.contains("非法") && body.contains("1..16"), "{body}");
+        // metrics：totals 三新计数 + loads 逐端点零 + now epoch-ms。
+        let (code, body) = http(P, "GET", "/openai/metrics", None);
+        assert_eq!(code, 200, "{body}");
+        for k in [
+            "\"upscale_count\"",
+            "\"failover_count\"",
+            "\"fallback_count\"",
+            "\"loads\"",
+            "\"now\"",
+        ] {
+            assert!(body.contains(k), "metrics 须含 {k}: {body}");
+        }
+        assert!(
+            body.contains(r#""1":0"#) && body.contains(r#""2":0"#),
+            "loads 每端点在途零值: {body}"
+        );
+        let now_at = body.find(r#""now":"#).expect("now 在") + r#""now":"#.len();
+        assert!(
+            body[now_at..].chars().next().is_some_and(|c| c.is_ascii_digit()),
+            "now 须数值: {body}"
+        );
+        // 仪表板页（门直通面）：200 + text/html + no-store + 字节恒等内嵌资源。
+        let page = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/ai.html"))
+            .expect("resources/ai.html 可读");
+        let page = String::from_utf8(page).expect("ai.html utf-8");
+        let (code, raw) = http(P, "GET", "/dashboard/ai.html", None);
+        assert_eq!(code, 200, "{code}");
+        let head = raw.split("\r\n\r\n").next().unwrap_or_default().to_lowercase();
+        assert!(head.contains("content-type: text/html"), "{head}");
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert!(
+            head.contains(&format!("content-length: {}", page.len())),
+            "body 字节数 = 资源文件: {head}"
+        );
+        assert!(raw.ends_with(&page), "响应体 = include_str! 资源恒等");
+        // 清引用（update 已清指针与升档）后端点可删 → loads 条目随删而变。
+        let (code, body) = http(P, "POST", "/openai/endpoint/remove", Some(r#"{"id":1}"#));
+        assert_eq!(code, 200, "清引用后删端点: {body}");
+        let (code, body) = http(P, "GET", "/openai/metrics", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(!body.contains(r#""1":0"#), "loads 随端点删而少: {body}");
+        assert!(body.contains(r#""2":0"#), "loads 其余端点仍在: {body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn openai_v2路由池与重命名与页面门控() {
+        // Todo3 判据组：route/add 池 happy+空池 400+悬空 404 / route/update 改名
+        // 与换池与错误分流 / 门态页面路由 303÷401（Accept: text/html 才 303[指令2]）。
+        let (_st, dir, handle) = serve_oai("oai_v2_route", 18779, true).await;
+        const P: u16 = 18779;
+        for url in ["http://a/", "http://b/"] {
+            let (code, body) = http(
+                P,
+                "POST",
+                "/openai/endpoint/add",
+                Some(&format!(r#"{{"url":"{url}","apikey":"kkkkkkkkkk"}}"#)),
+            );
+            assert_eq!(code, 200, "{body}");
+        }
+        // v2 route 键 + 两成员有序池。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(
+                r#"{"route":"gpt","targets":[{"endpoint":1,"model":"m-a"},{"endpoint":2,"model":"m-b"}]}"#,
+            ),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains(
+                r#""gpt":{"targets":[{"endpoint":1,"model":"m-a"},{"endpoint":2,"model":"m-b"}]}"#
+            ),
+            "池序与 v2 值形: {body}"
+        );
+        // 空池 400（非法）/ 悬空端点 404 / targets 元素形错 400。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"route":"e","targets":[]}"#),
+        );
+        assert_eq!(code, 400, "空池 400: {body}");
+        assert!(body.contains("非法"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"route":"d","targets":[{"endpoint":99,"model":"m"}]}"#),
+        );
+        assert_eq!(code, 404, "悬空引用 404: {body}");
+        assert!(body.contains("端点 99 不存在"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"route":"s","targets":[{"endpoint":"1","model":"m"}]}"#),
+        );
+        assert_eq!(code, 400, "成员形错 400: {body}");
+        assert!(body.contains("targets"), "{body}");
+        // route/update 改名：旧键去、新键在、池保持。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/update",
+            Some(r#"{"route":"gpt","new_name":"gpt2"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""routes":{"gpt2""#), "改名后视图: {body}");
+        assert!(!body.contains(r#""gpt":{"targets""#), "旧名已消失: {body}");
+        // route/update 整池替换 + 空补丁成功。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/update",
+            Some(r#"{"route":"gpt2","targets":[{"endpoint":2,"model":"m-c"}]}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains(r#""m-c""#) && !body.contains("m-b"), "整池替换: {body}");
+        let (code, body) = http(P, "POST", "/openai/route/update", Some(r#"{"route":"gpt2"}"#));
+        assert_eq!(code, 200, "空补丁成功: {body}");
+        // route/update 错误分流：不存在 404 / 重名 400 / 空池 400 / new_name 形错 400。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/update",
+            Some(r#"{"route":"nope","new_name":"x"}"#),
+        );
+        assert_eq!(code, 404, "改名不存在 404: {body}");
+        assert!(body.contains("路由 nope 不存在"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/add",
+            Some(r#"{"route":"other","targets":[{"endpoint":1,"model":"m"}]}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/update",
+            Some(r#"{"route":"gpt2","new_name":"other"}"#),
+        );
+        assert_eq!(code, 400, "改名撞名 400: {body}");
+        assert!(body.contains("已存在"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/update",
+            Some(r#"{"route":"gpt2","targets":[]}"#),
+        );
+        assert_eq!(code, 400, "换空池 400: {body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/openai/route/update",
+            Some(r#"{"route":"gpt2","new_name":7}"#),
+        );
+        assert_eq!(code, 400, "new_name 非串 400: {body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+        // 门控变体（同端口续起）：未认证页面路由 → HTML GET 303、其余 401。
+        let (_st2, dir2, handle2) = serve_gated("oai_v2_gate", P).await;
+        let (code, raw) = http_hdr(
+            P,
+            "GET",
+            "/dashboard/ai.html",
+            None,
+            &[("Accept", "text/html,application/xhtml+xml")],
+        );
+        assert_eq!(code, 303, "未认证 HTML GET 须 303: {raw}");
+        let raw_lc = raw.to_lowercase();
+        assert!(
+            raw_lc.contains("location: /login?next=/dashboard/ai.html"),
+            "回跳须指仪表板: {raw}"
+        );
+        assert!(raw_lc.contains("cache-control: no-store"), "{raw}");
+        let (code, raw) = http(P, "GET", "/openai", None);
+        assert_eq!(code, 401, "未认证 API 面 401: {raw}");
+        assert!(raw.contains("unauthorized"), "{raw}");
+        handle2.stop(true).await;
+        std::fs::remove_dir_all(&dir2).ok();
     }
 }

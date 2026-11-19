@@ -23,6 +23,9 @@
 //! - apikey 脱敏（[`mask_apikey`]）贯穿 view/回显；全 key 永不入 log。
 //! - `endpoint_remove` 引用闸（v2 扩展）：被路由池成员、任一端点 upscale 成员、
 //!   任一端点 failover 指针引用 → 拒删，中文错误列全部引用方。
+//! - [`OpenaiStore::endpoint_add_full`]：控制面 add 全字段入口（None 字段落默认；
+//!   指针/成员引用与 update 同闸）；[`OpenaiStore::route_update`]：改名 + 整池替换
+//!   （remove+insert 在同一 store 写锁内完成，外部观察者不见中间态）。
 //! - 本模块无锁：外层 RwLock（快照-克隆-放锁）属装配；无 HTTP/metrics 代码。
 //! - 在途闸与 RR 游标在同域 [`pool`] 模块（[`pool::LoadGauge`]）。
 
@@ -418,11 +421,22 @@ impl OpenaiStore {
         }
     }
 
-    /// 新增端点：url 必须 http(s)://、apikey 非空；v2 新字段全走默认
-    /// （active_limit=3 / failover_hops=4 / upscale=[] / failover=null）；
-    /// id = next_id 分配（不落盘推导，见模块头）并落盘。
-    /// 返回脱敏视图（全 key 不回传、不入 log）。
-    pub fn endpoint_add(&mut self, url: &str, apikey: &str) -> Result<EndpointView, String> {
+    /// 新增端点（v2 全字段形，控制面 POST /openai/endpoint/add 消费）：
+    /// url 必须 http(s)://、apikey 非空且无头值非法字符；`None` 可选字段落默认
+    /// （active_limit=3 / failover_hops=4 / upscale=[] / failover=null）。
+    /// 引用校验与 [`Self::endpoint_update`] 同闸：`failover_hops` 越界 Err 含
+    /// 「非法」（400 分流）；upscale/failover 成员引用端点必须已存在（Err 含
+    /// 「不存在」→ 404 分流）、model 非空（新端点 id 尚未分配，自指在 add 面不可达）。
+    /// id = next_id 分配（不落盘推导，见模块头）并落盘；返回脱敏视图。
+    pub fn endpoint_add_full(
+        &mut self,
+        url: &str,
+        apikey: &str,
+        active_limit: Option<u32>,
+        failover_hops: Option<u32>,
+        failover: Option<RouteTarget>,
+        upscale: Option<Vec<Vec<RouteTarget>>>,
+    ) -> Result<EndpointView, String> {
         check_url(url)?;
         if apikey.trim().is_empty() {
             return Err("端点 apikey 不能为空".to_string());
@@ -431,21 +445,40 @@ impl OpenaiStore {
         if apikey_illegal(apikey) {
             return Err("端点 apikey 含非法控制字符（HTTP 头值不允许）".to_string());
         }
+        if let Some(hops) = failover_hops
+            && !(1..=16).contains(&hops)
+        {
+            return Err(format!("failover_hops={hops} 超范围（须 1..16，非法）"));
+        }
+        let upscale = upscale.unwrap_or_default();
+        check_upscale(&upscale, |eid| self.has_endpoint(eid))?;
+        if let Some(ptr) = &failover {
+            if !self.has_endpoint(ptr.endpoint) {
+                return Err(format!("端点 {} 不存在", ptr.endpoint));
+            }
+            check_model(&ptr.model)?;
+        }
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
         let rule = EndpointRule {
             id,
             url: url.to_string(),
             apikey: apikey.to_string(),
-            active_limit: DEFAULT_ACTIVE_LIMIT,
-            failover_hops: DEFAULT_FAILOVER_HOPS,
-            failover: None,
-            upscale: Vec::new(),
+            active_limit: active_limit.unwrap_or(DEFAULT_ACTIVE_LIMIT),
+            failover_hops: failover_hops.unwrap_or(DEFAULT_FAILOVER_HOPS),
+            failover,
+            upscale,
         };
         let view = Self::view_of(&rule);
         self.endpoints.push(rule);
         self.save();
         Ok(view)
+    }
+
+    /// 新增端点（最简形）：v2 新字段全走默认，等价
+    /// `endpoint_add_full(url, apikey, None, None, None, None)`。
+    pub fn endpoint_add(&mut self, url: &str, apikey: &str) -> Result<EndpointView, String> {
+        self.endpoint_add_full(url, apikey, None, None, None, None)
     }
 
     /// 补丁端点（url/apikey 不可改，删除重加为已知限制）：
@@ -551,6 +584,60 @@ impl OpenaiStore {
         self.routes.insert(name.to_string(), pool.clone());
         self.save();
         Ok(pool)
+    }
+
+    /// 更新路由（控制面 POST /openai/route/update）：改名 + 整池替换，两字段皆
+    /// `None` = 空补丁成功（不改不动盘）。
+    /// - 原名不存在 → Err「路由 X 不存在」（404 分流）；
+    /// - `new_name` 与现存他路由重名 → Err「已存在」（400）；`new_name` == 原名或
+    ///   空串 → 视作不改名（空串只走 targets 路径；全空白亦不改名）；
+    /// - `targets: Some(..)` 整池替换（空池 Err「非法」、悬空端点 Err「不存在」、
+    ///   空模型 Err——与 route_add 同闸）；`None` = 池保持；
+    /// - 改名 = remove 旧键 + insert 新键。**双键写入非原子可容忍**（决议账）：
+    ///   两步在同一 `&mut self`（外层 RwLock 写锁）内完成，读者不见中间态；
+    ///   BTreeMap 键序变化导致落盘字节序变化为预期行为。
+    pub fn route_update(
+        &mut self,
+        name: &str,
+        new_name: Option<&str>,
+        targets: Option<Vec<RouteTarget>>,
+    ) -> Result<(), String> {
+        if !self.routes.contains_key(name) {
+            return Err(format!("路由 {name} 不存在"));
+        }
+        if let Some(new) = new_name
+            && new.trim() != name
+            && !new.trim().is_empty()
+            && self.routes.contains_key(new)
+        {
+            return Err(format!("路由 {new} 已存在"));
+        }
+        let pool = match targets {
+            Some(targets) => {
+                if targets.is_empty() {
+                    return Err("路由池不能为空（targets 为空，非法）".to_string());
+                }
+                for t in &targets {
+                    if !self.has_endpoint(t.endpoint) {
+                        return Err(format!("端点 {} 不存在", t.endpoint));
+                    }
+                    check_model(&t.model)?;
+                }
+                RoutePool { targets }
+            }
+            None => self.routes[name].clone(),
+        };
+        match new_name {
+            Some(new) if new.trim() != name && !new.trim().is_empty() => {
+                self.routes.remove(name);
+                self.routes.insert(new.trim().to_string(), pool);
+            }
+            _ => {
+                self.routes.insert(name.to_string(), pool);
+            }
+        }
+        self.save();
+        Ok(())
     }
 
     /// 删除路由：不存在 → false；移除 → true + 落盘。
@@ -1259,6 +1346,78 @@ mod tests {
         let t = &p.targets[0];
         assert_eq!((t.endpoint_id, t.url.as_str(), t.model.as_str()), (e.id, "https://api.x/v1", "real-model"));
         assert_eq!(t.apikey, sample_key_20(), "克隆体含全凭证（锁外中继用）");
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn endpoint_add_full全字段与默认与越界悬空各拒一式() {
+        let path = selftest_path("add_full");
+        fs::remove_file(&path).ok();
+        let mut st = OpenaiStore::load_from(path.clone());
+        let base = st.endpoint_add("http://base/", "kkkkkkkkkk").expect("base");
+        // 全字段合法：limit/hops/容灾指针/两组升档。
+        let e = st
+            .endpoint_add_full(
+                "http://hi/",
+                "kkkkkkkkkk",
+                Some(0),
+                Some(16),
+                Some(target(base.id, "fb")),
+                Some(vec![vec![target(base.id, "pro")], vec![]]),
+            )
+            .expect("全字段 add");
+        assert_eq!((e.id, e.active_limit, e.failover_hops), (2, 0, 16));
+        assert_eq!(e.failover, Some(target(base.id, "fb")));
+        assert_eq!(e.upscale.len(), 2);
+        // None 字段落默认（与 endpoint_add 同形）。
+        let d = st.endpoint_add_full("http://d/", "kkkkkkkkkk", None, None, None, None).expect("默认形");
+        assert_eq!((d.active_limit, d.failover_hops, d.failover.clone(), d.upscale.len()), (3, 4, None, 0));
+        // 越界 hops → 「非法」（400 分流）；悬空引用 → 「不存在」（404 分流）；均不动表。
+        assert!(st.endpoint_add_full("http://x/", "kk", None, Some(0), None, None)
+            .unwrap_err()
+            .contains("非法"));
+        assert!(st.endpoint_add_full("http://x/", "kk", None, None, Some(target(404, "m")), None)
+            .unwrap_err()
+            .contains("端点 404 不存在"));
+        assert!(st.endpoint_add_full("http://x/", "kk", None, None, None, Some(vec![vec![target(404, "m")]]))
+            .unwrap_err()
+            .contains("不存在"));
+        assert_eq!(st.view().endpoints.len(), 3, "三拒不动表");
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn route_update改名与整池替换与错误分流() {
+        let path = selftest_path("route_update");
+        fs::remove_file(&path).ok();
+        let mut st = OpenaiStore::load_from(path.clone());
+        let a = st.endpoint_add("http://a/", "kkkkkkkkkk").expect("a");
+        let b = st.endpoint_add("http://b/", "kkkkkkkkkk").expect("b");
+        st.route_add("old", vec![target(a.id, "m-a")]).expect("r");
+        // 改名：旧键消失、新键在、池保持。
+        st.route_update("old", Some("new"), None).expect("改名");
+        let v = st.view();
+        assert!(!v.routes.contains_key("old") && v.routes.contains_key("new"), "改名生效");
+        assert_eq!(v.routes["new"].targets, vec![target(a.id, "m-a")], "改名不动池");
+        // 整池替换：成员与序全换。
+        st.route_update("new", None, Some(vec![target(b.id, "m-b"), target(a.id, "m-a2")]))
+            .expect("换池");
+        assert_eq!(st.view().routes["new"].targets.len(), 2);
+        assert_eq!(st.view().routes["new"].targets[0].model, "m-b");
+        // 空补丁 = 成功不改。
+        st.route_update("new", None, None).expect("空补丁");
+        // 错误分流：不存在 404 / 重名 400 / 空池 400 / 悬空 404 / 空模型 400。
+        assert!(st.route_update("nope", Some("x"), None).unwrap_err().contains("不存在"));
+        st.route_add("taken", vec![target(a.id, "m")]).expect("r2");
+        assert!(st.route_update("new", Some("taken"), None).unwrap_err().contains("已存在"));
+        assert!(st.route_update("new", None, Some(vec![])).unwrap_err().contains("非法"));
+        assert!(st.route_update("new", None, Some(vec![target(404, "m")])).unwrap_err().contains("不存在"));
+        assert!(st.route_update("new", None, Some(vec![target(a.id, " ")])).unwrap_err().contains("模型"));
+        assert_eq!(st.view().routes.len(), 2, "错误分支不动表");
+        // 改名+换池一体 + 重载落盘验证。
+        st.route_update("new", Some("fin"), Some(vec![target(b.id, "m-z")])).expect("双操作");
+        let st2 = OpenaiStore::load_from(path.clone());
+        assert_eq!(st2.view().routes["fin"].targets, vec![target(b.id, "m-z")]);
         fs::remove_file(&path).ok();
     }
 
