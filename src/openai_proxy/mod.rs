@@ -323,24 +323,21 @@ impl OpenaiStore {
         for e in &mut st.endpoints {
             let self_id = e.id;
             for group in &mut e.upscale {
-                group.retain(|t| {
-                    let keep = match ids.contains(&t.endpoint) {
-                        true => match check_model(&t.model) {
-                            Ok(()) => true,
-                            Err(_) => {
-                                log::warn!("openai 配置端点 {self_id} 升档成员模型名为空，已剔除该项");
-                                false
-                            }
-                        },
-                        false => {
-                            log::warn!(
-                                "openai 配置端点 {self_id} 升档成员引用不存在端点 {}，已剔除该项",
-                                t.endpoint
-                            );
+                group.retain(|t| match ids.contains(&t.endpoint) {
+                    true => match check_model(&t.model) {
+                        Ok(()) => true,
+                        Err(_) => {
+                            log::warn!("openai 配置端点 {self_id} 升档成员模型名为空，已剔除该项");
                             false
                         }
-                    };
-                    keep
+                    },
+                    false => {
+                        log::warn!(
+                            "openai 配置端点 {self_id} 升档成员引用不存在端点 {}，已剔除该项",
+                            t.endpoint
+                        );
+                        false
+                    }
                 });
             }
         }
@@ -372,24 +369,21 @@ impl OpenaiStore {
         }
         // 路由域：池成员悬空/空模型 → 剔项；剔后空池 → 整条路由 skip[指令8]。
         for (name, mut pool) in doc.routes {
-            pool.targets.retain(|t| {
-                let keep = match st.endpoints.iter().any(|x| x.id == t.endpoint) {
-                    true => match check_model(&t.model) {
-                        Ok(()) => true,
-                        Err(_) => {
-                            log::warn!("openai 配置路由 {name} 成员模型名为空，已剔除该项");
-                            false
-                        }
-                    },
-                    false => {
-                        log::warn!(
-                            "openai 配置路由 {name} 成员引用不存在端点 {}，已剔除该项",
-                            t.endpoint
-                        );
+            pool.targets.retain(|t| match st.endpoints.iter().any(|x| x.id == t.endpoint) {
+                true => match check_model(&t.model) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        log::warn!("openai 配置路由 {name} 成员模型名为空，已剔除该项");
                         false
                     }
-                };
-                keep
+                },
+                false => {
+                    log::warn!(
+                        "openai 配置路由 {name} 成员引用不存在端点 {}，已剔除该项",
+                        t.endpoint
+                    );
+                    false
+                }
             });
             if pool.targets.is_empty() {
                 log::warn!("openai 配置路由 {name} 池为空（targets 缺失/空或成员全悬空），已跳过该条");
@@ -488,6 +482,7 @@ impl OpenaiStore {
     ///   （Err 含「端点 {id} 不存在」→ 404 分流）、model 非空；
     /// - `failover: Some(Some(ptr))` 重指（指针自带 endpoint+model；自指合法；
     ///   悬空 Err 404、空模型 Err 400）/ `Some(None)` 清除。
+    ///
     /// 不存在 → Err「端点不存在」；成功 → 脱敏视图 + 落盘。
     pub fn endpoint_update(&mut self, id: u32, patch: &EndpointPatch) -> Result<EndpointView, String> {
         let Some(idx) = self.endpoints.iter().position(|e| e.id == id) else {
