@@ -248,6 +248,8 @@ pub struct TeeParser<S> {
     text: String,
     overflow: bool,
     finalized: bool,
+    /// 已见 `data: [DONE]` 事件（流正常收尾判据；断流 = 未见到）。
+    done: bool,
     usage: Option<UsageExtract>,
     bytes_out: u64,
     carry: [u8; CARRY],
@@ -265,6 +267,7 @@ impl<S> TeeParser<S> {
             text: String::new(),
             overflow: false,
             finalized: false,
+            done: false,
             usage: None,
             bytes_out: 0,
             carry: [0; CARRY],
@@ -285,6 +288,12 @@ impl<S> TeeParser<S> {
     /// true = delta 累积超 1MB 熔断，完成侧以 bytes/4 估算。
     pub fn bytes_fallback(&self) -> bool {
         self.overflow
+    }
+
+    /// 流是否以 `data: [DONE]` 正常收尾。false + 无 usage = 上游断流/未收尾，
+    /// 完成侧必然不完整（消费方 relay `SseBody::finalize` 据此强标 estimated）。
+    pub fn saw_done(&self) -> bool {
+        self.done
     }
 
     /// 直通累计字节数（响应轴计量与 bytes/4 兜底共用）。
@@ -352,6 +361,7 @@ impl<S> TeeParser<S> {
     fn handle_event(&mut self, ev: &[u8]) {
         if contains_marker(ev, b"[DONE]") {
             // usage 事件恒先于 [DONE] 到达 → 此刻尾缓冲已含末块。
+            self.done = true;
             self.finalize_usage();
         }
         if !contains_marker(ev, b"delta") {
@@ -367,6 +377,7 @@ impl<S> TeeParser<S> {
             }
             if payload == b"[DONE]" {
                 // usage 事件恒先于 [DONE] 到达 → 此刻尾缓冲已含末块。
+                self.done = true;
                 self.finalize_usage();
                 continue;
             }

@@ -299,7 +299,7 @@ async fn openai_view_json(state: &AppState) -> web::HttpResponse {
 /// 请求：无请求体、无 query。
 /// 响应：恒 200
 /// `{"endpoints":[{"id":u32,"url":str,"apikey":掩码str,"active_limit":u32,
-/// "failover_hops":u32,"failover":u32|null,"upscale":[[[{endpoint,model}]]]}],
+/// "failover_hops":u32,"failover":{"endpoint":u32,"model":str}|null,"upscale":[[[{endpoint,model}]]]}],
 /// "routes":{"<路由名>":{"targets":[{"endpoint":u32,"model":str}]}}}`；
 /// 降级态（openai=None）回同形空视图 `{"endpoints":[],"routes":{}}`。
 async fn openai_view(state: &AppState, _request_state: ()) -> web::HttpResponse {
@@ -724,6 +724,7 @@ mod tests {
             proxy_spawner: Some(spawner),
             openai,
             openai_metrics: std::sync::Arc::new(crate::openai_proxy::metrics::Metrics::default()),
+            openai_loads: crate::openai_proxy::pool::LoadGauge::new(),
         };
         let svc = st.clone();
         let handle = web::HttpServer::new(async move |_| {

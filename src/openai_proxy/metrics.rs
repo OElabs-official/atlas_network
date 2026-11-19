@@ -70,11 +70,18 @@ pub struct Metrics {
     in_bytes: AtomicU64,
     out_bytes: AtomicU64,
     estimated_count: AtomicU64,
+    /// 升档转发成功事件计数（relay 池执行器 ④.1 命中，独立于 record）。
+    upscale_count: AtomicU64,
+    /// failover 跳成功承接事件计数（容灾链上目标转发成功，④.3）。
+    failover_count: AtomicU64,
+    /// 升档败退回基座事件计数（探测阶段全败/无空闲后落基座，④.1→④.2）。
+    fallback_count: AtomicU64,
     ring: [Slot; RING_SECS],
     clock: Clock,
 }
 
-/// 总量视图（JSON 就绪）。
+/// 总量视图（JSON 就绪）。三个切换计数为池执行器事件轴（独立于 record，
+/// 语义钉死于 relay 模块头 ⑨：升档转发成功 / failover 跳成功承接 / 升档败退回基座）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct TotalsView {
     pub reqs: u64,
@@ -84,6 +91,9 @@ pub struct TotalsView {
     pub in_bytes: u64,
     pub out_bytes: u64,
     pub estimated_count: u64,
+    pub upscale_count: u64,
+    pub failover_count: u64,
+    pub fallback_count: u64,
 }
 
 /// 秒桶视图：陈旧桶（age ≥ RING_SECS 或从未写入）计数报 0。
@@ -134,6 +144,9 @@ impl Metrics {
             in_bytes: AtomicU64::new(0),
             out_bytes: AtomicU64::new(0),
             estimated_count: AtomicU64::new(0),
+            upscale_count: AtomicU64::new(0),
+            failover_count: AtomicU64::new(0),
+            fallback_count: AtomicU64::new(0),
             ring: array::from_fn(|_| Slot::new()),
             clock,
         }
@@ -194,7 +207,30 @@ impl Metrics {
             in_bytes: self.in_bytes.load(Ordering::Relaxed),
             out_bytes: self.out_bytes.load(Ordering::Relaxed),
             estimated_count: self.estimated_count.load(Ordering::Relaxed),
+            upscale_count: self.upscale_count.load(Ordering::Relaxed),
+            failover_count: self.failover_count.load(Ordering::Relaxed),
+            fallback_count: self.fallback_count.load(Ordering::Relaxed),
         }
+    }
+
+    /// 事件计数 +1（三计数与 record 落账正交：一次服务至多一 record + 一类事件计数）。
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 升档转发成功 +1（池执行器 ④.1：升档成员实际服务了请求）。
+    pub fn count_upscale(&self) {
+        Self::bump(&self.upscale_count);
+    }
+
+    /// failover 跳成功承接 +1（池执行器 ④.3：容灾链目标实际服务了请求）。
+    pub fn count_failover(&self) {
+        Self::bump(&self.failover_count);
+    }
+
+    /// 升档败退回基座 +1（池执行器 ④.1 探测阶段全部不可用/无空闲后转 ④.2）。
+    pub fn count_fallback(&self) {
+        Self::bump(&self.fallback_count);
     }
 
     /// 写侧懒旋转：`epoch % 60` 归桶；陈旧桶先清零计数再 CAS 换秒（双清零幂等无害）。

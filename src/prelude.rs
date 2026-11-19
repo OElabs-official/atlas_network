@@ -52,6 +52,21 @@ pub struct AppState {
     pub openai: Option<Arc<tokio::sync::RwLock<crate::openai_proxy::OpenaiStore>>>,
     /// openai 计量（relay 落账 + T4 GET /openai/metrics 面）；重启清零。
     pub openai_metrics: Arc<crate::openai_proxy::metrics::Metrics>,
+    /// openai 在途并发闸（升档探测准入 + 强发计数 + per-(端点,组) RR 游标）；
+    /// loads HTTP 视图由 api 层合成（metrics.rs 零 store 依赖）。
+    pub openai_loads: Arc<crate::openai_proxy::pool::LoadGauge>,
+}
+
+/// 身份配置缓存（standard_dev.md：配置文件加载使用 std OnceLock）。
+static IDENTITY: OnceLock<Identity> = OnceLock::new();
+
+/// 配置加载统一入口：首次调用读盘（缺失则生成并落盘），之后命中 `OnceLock` 缓存。
+pub fn identity() -> io::Result<&'static Identity> {
+    if let Some(id) = IDENTITY.get() {
+        return Ok(id);
+    }
+    let id = Identity::load_or_create()?;
+    Ok(IDENTITY.get_or_init(|| id))
 }
 
 impl Identity {

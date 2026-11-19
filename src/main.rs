@@ -140,6 +140,8 @@ async fn main() -> std::io::Result<()> {
         None => "配置不可用（降级）".to_string(),
     };
     let openai_metrics = Arc::new(openai_proxy::metrics::Metrics::default());
+    // 在途并发闸 + RR 游标表（升档探测准入 / loads 如实计数，relay 池执行器消费）
+    let openai_loads = openai_proxy::pool::LoadGauge::new();
 
     let state = Arc::new(prelude::AppState {
         identity: identity.clone(),
@@ -150,6 +152,7 @@ async fn main() -> std::io::Result<()> {
         proxy_spawner: spawner,
         openai,
         openai_metrics,
+        openai_loads,
     });
 
     println!("=======================================");

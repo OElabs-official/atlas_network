@@ -1,43 +1,69 @@
-//! /v1 中继服务层：model 路由 + 共享 client + tee 直通 + OpenAI 错误壳（计划 openai-proxy T3）。
+//! /v1 中继服务层：路由池执行器 + 空闲升档 + 容灾链 + 共享 client + tee 直通 +
+//! OpenAI 错误壳（计划 openai-pool-upscale Todo 2，蓝本 `http_proxy/proxy.rs`）。
 //!
-//! 语义（计划 todo 3 步骤 ⓪..⑨，蓝本 `http_proxy/proxy.rs`）：
+//! 语义（⓪..⑩，语义即法律）：
 //! - ⓪ 顶部 Bearer 授权（调研 §5-R3）：`auth.json relay.enabled` 时 `Authorization:
 //!   Bearer <t>` 与 token 集逐个常数时间比对，未命中 → 401（OpenAI 错误壳形态由
 //!   auth 模块给出，本层不重壳）；disabled（缺省）= Pass(None) 直通，现网零回归；
 //!   命中 token 名仅 `log::debug` 归因（计量按名归因 TODO 见落账处）；
 //! - ① 请求体全缓冲 ≤ [`MAX_BODY_BYTES`]（超限 413 中文壳）→ serde 解析（失败 400 壳）；
 //! - ② 取 `model` → RwLock 读**快照-克隆-放锁**（锁内零 I/O；在途请求跑克隆快照，
-//!   端点中途被删不受影响）→ miss → 404 壳「模型 X 无路由」；
-//! - ②.5 上游 URL = `endpoint.url` 去尾斜杠 + `/` + 请求路径剥去前导 `/v1/` 的尾部
-//!   （`chat/completions`|`completions`|`embeddings`），query 照蓝本拼接——先剥 `/v1`
-//!   防 `.../v1/v1/` 双缀；
-//! - ③ 体改写：`model` 换真实名；`"stream":true` 且无 `stream_options` 键 → 注入
-//!   `{"include_usage":true}`（客户端显式 `include_usage:false` 尊重不注入）；重序列化
-//!   后由整实体重算 Content-Length；`Authorization: Bearer <配置 key>` **替换**客户端
-//!   原值（客户端 Authorization 绝不透传上游，A3 决议）；
-//! - ④ 共享 [`Client`]（OnceLock 一次构建；openssl feature 下 builder 自带默认 openssl
-//!   TLS connector，https 上游免补依赖）；头阶段 `tokio::time::timeout` 默认 30s，
-//!   窗口经 [`set_header_timeout`] 注入（镜像 proxy.rs `with_timeout` 先例）；
-//! - ⑤ 超时→504 壳、连接失败→502 壳（type=upstream_error，message 中文）；配置凭证
-//!   含头值非法字符→500 壳（type=api_error，code=invalid_credential；F2 V-1 纵深，
-//!   热路径无 panic 断言依赖）；
-//!   **上游任意 4xx/5xx 原样透传状态+体**（不包裹）；
-//! - ⑥ 响应 hop-strip 集沿用 proxy.rs:31-36；`content-type` 含 text/event-stream →
+//!   端点中途被删不受影响）→ miss → 404 壳「模型 X 无路由」；链前错误（400 坏 JSON /
+//!   缺 model、404 无路由、413 超限、503 降级、401）不入池、单发响应、不落账；
+//! - ③ 请求预备（每请求一次）：`"stream":true` 且无 `stream_options` 键 → 注入
+//!   `{"include_usage":true}`（客户端显式 `include_usage:false` 尊重不注入），**仅注入
+//!   一次**；客户端 Authorization 绝不透传上游（A3 决议）、Host/逐跳头剔除；
+//! - ④ 执行流（池按序，对每目标 T=(端点E, model)）：
+//!   - ④.1 **升档探测**（仅当 E 配升档组）：组序 × 组内 RR（游标键 `(E, 组序)`，
+//!     每成员恰一次）；空闲判定 = `gauge.try_admit(成员端点, 该端点 active_limit)`
+//!     —— **并发闸仅在此路径生效**；准入→改写转发：成功=服务（`count_upscale`，
+//!     guard 随响应生命周期）；Unavailable→guard 落、探下一候选；Rejected→即停透传
+//!     [指令7]。**升档成员自身的升档/容灾不递归（一层）**。全成员不可用/无空闲 →
+//!     `count_fallback` → ④.2。
+//!   - ④.2 **基座强发**：`try_admit(E, 0)`（计数不受闸，loads 如实可超阈）转发 T。
+//!   - ④.3 **容灾链**（仅当探测与基座均 Unavailable）：`cur=T.端点`；预算 = T 端点配置
+//!     `failover_hops`（**按单链独立计数**）；`visited` 每链初始化含基座端点；循环
+//!     ≤预算：`ptr=cur.failover`（`Option<RouteTarget>`，**指针自带 model**，容灾模型
+//!     可递归容灾）；None→链尽；`ptr.endpoint` 已 visited→停（**环收敛**）；否则
+//!     visited 插入、`cur=ptr.endpoint`、目标=(ptr.endpoint, ptr.model) 强发
+//!     `try_admit(cur,0)`；成功=服务（`count_failover`）。
+//!   - ④.4 链尽 → 池下一目标（visited/预算重新初始化；最坏总尝试 = 池长×(1+hops)）。
+//! - ⑤ **失败分类器（单点 [`fail_once`]）**：`Unavailable` = 连接失败 / 头阶段超时
+//!   （**每跳独立** [`header_timeout`] 窗，默认 30s，经 [`set_header_timeout`] 注入）/
+//!   上游 5xx / 上游 429 / 本地 invalid_credential（配置缺陷可被池救）；`Rejected` =
+//!   上游 4xx（非 429）→ **立即原样透传结束**（不进池下一目标、不升档回退、不计
+//!   fallback，既有回归 `上游400体原样透传_不被壳包裹` 语义不变）。
+//! - ⑥ **全池耗尽出壳**：最后观察 = 上游 5xx/429 → **原样透传该上游响应**（状态+头+
+//!   体逐字节，不包裹）；否则本地壳（超时→504 / 连接败→502 / 凭证→500，
+//!   type=upstream_error/api_error）。
+//! - ⑦ 响应 hop-strip 集沿用 proxy.rs:31-36；`content-type` 含 text/event-stream →
 //!   [`TeeParser`] 包装 payload → `streaming()`，上游缺 Cache-Control/X-Accel-Buffering
-//!   时注入 no-cache/no；非流整读→重发（同时供 usage 提取）；
-//! - ⑦ 计量落账：tokens/字节按 T2 优先级 `usage > tokenizer > bytes/4`；record 于流终
-//!   /整读后；SSE 体的 [`SseBody`] 包装器在**流终与 Drop 两路均终账（幂等：至多一次）**
-//!   ——客户断连/上游早断时以已观测文本 tokenizer、再退 bytes/4 并标 estimated=true，
-//!   保证「中断 ≠ token 零记」；
-//! - ⑧ **已知限制：半开流无空闲超时**——超时窗只覆盖头阶段（连接+发出请求+响应头），
-//!   响应体开始流动后无逐事件/空闲超时；半开 SSE 连接依赖上游或 TCP 层自行收尾。
-//! - ⑨ catch-all `/v1/{_tail:.*}` → 404 OpenAI 中文壳（A6 闭环）。**ntex 按注册顺序
+//!   时注入 no-cache/no；非流整读→重发（同时供 usage 提取）。SSE **出头后不回退**：
+//!   流已开始直通后上游断流只透传收尾，不换目标重放。
+//! - ⑧ **计量：每客户端请求恰一条 [`UsageRecord`](metrics::UsageRecord)**。服务成功
+//!   → usage/完成侧文本/out_bytes 全取自**实际服务端点**的响应（SSE 沿用 TeeParser +
+//!   finalize 机制；断流无 usage 且未见 `[DONE]` → 必标 estimated）；Rejected → 透传
+//!   落账路径一条（不变）；全链耗尽未获服务 → 一条 bytes/4 兜底 record
+//!   （estimated=true、out_bytes=0、in_bytes=最后一次尝试体长）。**failed-hop 的响应体
+//!   只 log 不入账**（不 tokenize、不计 out_bytes、不增 estimated、reqs 不重复计）。
+//!   准入 [`pool::Guard](super::pool::Guard)` 入响应生命周期：SseBody 随 Account
+//!   Drop 释放、非流于 read_full 完成点释放、早败/换跳即时释放（三路径配平）。
+//! - ⑨ 事件计数（[`Metrics::count_upscale`]/`count_failover`/`count_fallback`，
+//!   独立于 record）：升档转发成功 / failover 跳成功承接 / 升档败退回基座各 +1。
+//!   `GET /openai/metrics` 响应 additive 携带三计数（loads 视图由 api 层合成，
+//!   本域零 store 依赖）。
+//! - ⑩ catch-all `/v1/{_tail:.*}` → 404 OpenAI 中文壳（A6 闭环）。**ntex 按注册顺序
 //!   匹配（无自动静态优先）——[`config_unknown_tail`] 必须是 config_router 中最后一条
 //!   /v1 路由**，T4 的 `/v1/models` 等精确路由须插在 [`config_relay_routes`] 与其之间。
+//!
+//! 每跳独立规则：model 按目标改写（容灾指针自带 model）、CL 重算、Host 由目标 url
+//! authority、Authorization=Bearer 目标 apikey。共享 [`Client`] thread-local 一次
+//! 构建（openssl feature 下自带 TLS connector）。
 //!
 //! `AppState.openai` 为 None（T4 装配前的合法降级态）→ 503 中文壳；空表 = 正常 miss
 //! 路径（404 壳），非 503。
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -55,8 +81,10 @@ use ntex::web;
 use serde_json::{Value, json};
 
 use crate::auth::{self, AuthCfg, RelayVerdict};
-use crate::openai_proxy::metrics::Metrics;
+use crate::openai_proxy::metrics::{Metrics, UsageRecord};
+use crate::openai_proxy::pool;
 use crate::openai_proxy::usage::{self, TeeParser};
+use crate::openai_proxy::ResolvedTarget;
 use crate::prelude::AppState;
 
 /// 请求体全缓冲上限（超限 413 中文壳；计划钉死 2MB）。
@@ -163,17 +191,22 @@ fn completion_text_json(body: &[u8]) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// SSE 终账上下文：落账凭据（请求侧字节/原文）+ 至多一次门闩。
+/// SSE 终账上下文：落账凭据（请求侧字节/原文）+ 至多一次门闩 + 在途准入守卫。
+/// [`pool::Guard`] 随本结构进出：SseBody 正常终读后由服务层 Drop、客户断连由 abort
+/// Drop —— 两条释放路径与早败路径（guard 在 fail_once 返回前落）共同构成三路径配平。
 struct Account {
     metrics: Arc<Metrics>,
     /// 原始客户端请求体（usage 缺席时锁外 prompt_side 兜底分词用）。
     body: Vec<u8>,
     in_bytes: u64,
     done: bool,
+    /// 本跳在途准入守卫（Drop 即对所属端点计数 −1，随响应生命周期）。
+    _guard: pool::Guard,
 }
 
-/// ⑥⑦ SSE 直通体：TeeParser 逐 chunk 恒等直通（TTFB 零损伤），流终与 Drop 两路
-/// 经 [`SseBody::finalize`] 幂等终账（至多一次；Drop 路 usage 缺席必标 estimated）。
+/// ⑦⑧ SSE 直通体：TeeParser 逐 chunk 恒等直通（TTFB 零损伤），流终与 Drop 两路
+/// 经 [`SseBody::finalize`] 幂等终账（至多一次；Drop 路或断流未见 `[DONE]` 且上游
+/// 未报 usage → 必标 estimated——完成侧必然不完整）。
 struct SseBody<S>
 where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
@@ -186,13 +219,20 @@ impl<S> SseBody<S>
 where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
 {
-    fn new(tee: TeeParser<S>, metrics: Arc<Metrics>, body: Vec<u8>, in_bytes: u64) -> Self {
-        SseBody { tee, account: Account { metrics, body, in_bytes, done: false } }
+    fn new(
+        tee: TeeParser<S>,
+        metrics: Arc<Metrics>,
+        body: Vec<u8>,
+        in_bytes: u64,
+        guard: pool::Guard,
+    ) -> Self {
+        SseBody { tee, account: Account { metrics, body, in_bytes, done: false, _guard: guard } }
     }
 
     /// 终账（幂等）：优先级 `usage > tokenizer > bytes/4` 由 T2 [`usage::resolve`] 裁决；
-    /// Drop 路（客户端断连/上游早断）且上游未报 usage → 强制 estimated=true（中断的
-    /// 完成侧必然不完整），保证「中断 ≠ token 零记」。
+    /// Drop 路（客户端断连/上游早断）**或**流终但未见 `data: [DONE]`（上游出头断流，
+    /// 直通不回退）且上游未报 usage → 强制 estimated=true（中断的完成侧必然不完整），
+    /// 保证「中断 ≠ token 零记」。
     fn finalize(&mut self, from_drop: bool) {
         if self.account.done {
             return;
@@ -212,7 +252,7 @@ where
             self.account.in_bytes,
             out_bytes,
         );
-        if from_drop && upstream_usage.is_none() {
+        if upstream_usage.is_none() && (from_drop || !self.tee.saw_done()) {
             rec.estimated = true;
         }
         self.account.metrics.record(&rec);
@@ -299,7 +339,7 @@ async fn relay_with(
             "invalid_json",
         );
     };
-    let Some(model) = doc.get("model").and_then(Value::as_str) else {
+    let Some(model) = doc.get("model").and_then(Value::as_str).map(str::to_owned) else {
         return shell(
             StatusCode::BAD_REQUEST,
             "请求体缺少 model 字段（400）".into(),
@@ -307,11 +347,10 @@ async fn relay_with(
             "missing_model",
         );
     };
-    // ② 快照-克隆-放锁（锁内零 I/O；guard 随语句结束释放，克隆体锁外使用）
-    //    v2 桥接波：路由值已是目标池（ResolvedPool），执行语义暂保持单目标 =
-    //    池首成员（targets[0]）；池内切换/升档/容灾执行流归 Todo 2 重做。
+    // ② 快照-克隆-放锁（锁内零 I/O；guard 随语句结束释放，克隆体锁外使用）。
+    //    路由值 = 有序目标池（ResolvedPool），执行流 ④.1..④.4 见模块头。
     let snapshot = { store.read().await.snapshot() };
-    let Some(route) = snapshot.routes.get(model).and_then(|p| p.targets.first()).cloned() else {
+    let Some(route) = snapshot.routes.get(model.as_str()).cloned() else {
         return shell(
             StatusCode::NOT_FOUND,
             format!("模型 {model} 无路由（404）"),
@@ -319,72 +358,230 @@ async fn relay_with(
             "model_not_found",
         );
     };
-    drop(snapshot);
-    // ②.5 上游 URL：base 去尾斜杠 + 剥 /v1 前缀的路径尾（防双缀）+ query 照蓝本拼接
-    let base = route.url.trim_end_matches('/');
-    let url = match req.uri().query() {
-        Some(q) => format!("{base}/{op}?{q}"),
-        None => format!("{base}/{op}"),
-    };
-    // ③ 体改写：真实模型名 + 缺省注入 include_usage（显式 false 尊重）
-    doc.insert("model".into(), Value::String(route.model.clone()));
+    // ③ 请求预备（每请求一次）：缺省注入 include_usage（显式 false 尊重）+ 头预筛
     let wants_stream = doc.get("stream").is_some_and(|s| matches!(s, Value::Bool(true)));
     if wants_stream && !doc.contains_key("stream_options") {
         doc.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    // 重序列化（紧凑形；整实体发送 → CL 由体量重算）
-    let upstream_body = serde_json::to_string(&doc).expect("Map 源自合法 JSON，序列化不失败");
-    let in_bytes = upstream_body.len() as u64;
-    // ④ 共享 client + 头直拷（剔逐跳/Host/客户端 Authorization）+ 凭证替换
-    let client = shared_client();
-    let mut rb = client.request(Method::POST, url.as_str());
+    let mut shared_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for (name, value) in req.headers() {
         let n = name.as_str();
         if !is_hop_header(n) && n != "host" && n != "authorization" {
-            rb.headers_mut().append(name.clone(), value.clone());
+            shared_headers.push((name.clone(), value.clone()));
         }
     }
-    // 上游 Host 恒由配置 url 的权威域派生（客户端 Host 不泄漏；SNI 由 ntex 按 URL 处理）
-    let authority = route
+    let shared = SharedReq { op, query: req.uri().query().map(|q| q.to_string()), headers: shared_headers };
+    let gauge = &state.openai_loads;
+    let metrics = &state.openai_metrics;
+    let rule_of = |id: u32| snapshot.endpoints.iter().find(|e| e.id == id);
+    // ⑤/⑥ 链上末位观察（耗尽出口形态与兜底 record 的 in_bytes 凭据）
+    let mut last_fail: Option<ShellInfo> = None;
+    let mut last_in_bytes: u64 = 0;
+    // ④ 池按序执行（最坏总尝试 = 池长 × (1 + hops)）
+    for t in &route.targets {
+        // ④.1 升档探测（并发闸仅此路径生效；组序 × 组内 RR，每成员恰一次）
+        if let Some(base_rule) = rule_of(t.endpoint_id).filter(|r| !r.upscale.is_empty()) {
+            for (gi, group) in base_rule.upscale.iter().enumerate() {
+                let cursor = gauge.rr_cursor(t.endpoint_id, gi);
+                for _ in 0..group.len() {
+                    let m = &group[cursor.next(group.len())];
+                    let Some(mrule) = rule_of(m.endpoint) else { continue };
+                    // 空闲判定 = 受闸准入（limit 取被转入端点自身配置；满员跳下一成员）
+                    let Some(guard) = gauge.try_admit(m.endpoint, mrule.active_limit) else { continue };
+                    let mt = ResolvedTarget {
+                        endpoint_id: m.endpoint,
+                        url: mrule.url.clone(),
+                        apikey: mrule.apikey.clone(),
+                        model: m.model.clone(),
+                    };
+                    match fail_once(&mt, &shared, &mut doc, &body, metrics, guard, &mut last_in_bytes).await {
+                        Ok(resp) => {
+                            metrics.count_upscale();
+                            return resp;
+                        }
+                        // [指令7] 探测成员 4xx = 即停透传：不回退基座、不加 fallback
+                        Err(Fail::Rejected(resp)) => return resp,
+                        // 败跳不记末位观察：④.2 基座恒随后执行并覆写（或已 return）
+                        Err(Fail::Unavailable(_)) => {}
+                    }
+                }
+            }
+            // 全成员不可用/无空闲 → 计退回，转 ④.2 基座强发
+            metrics.count_fallback();
+        }
+        // ④.2 基座强发（limit=0 计数不受闸；loads 如实可超阈呈现）
+        let hops = rule_of(t.endpoint_id).map_or(0, |r| r.failover_hops);
+        let guard = gauge.try_admit(t.endpoint_id, 0).expect("limit=0 恒准入");
+        match fail_once(t, &shared, &mut doc, &body, metrics, guard, &mut last_in_bytes).await {
+            Ok(resp) => return resp,
+            Err(Fail::Rejected(resp)) => return resp,
+            Err(Fail::Unavailable(s)) => {
+                last_fail = Some(s);
+                // ④.3 容灾链：预算/visited 按单链独立；visited 初始化含基座（自指即断）
+                let mut visited: HashSet<u32> = HashSet::new();
+                visited.insert(t.endpoint_id);
+                let mut cur = t.endpoint_id;
+                for _ in 0..hops {
+                    let Some(ptr) = rule_of(cur).and_then(|r| r.failover.clone()) else { break };
+                    if !visited.insert(ptr.endpoint) {
+                        break; // 环收敛：已走过即停
+                    }
+                    let Some(crule) = rule_of(ptr.endpoint) else { break };
+                    cur = ptr.endpoint;
+                    let hop_t = ResolvedTarget {
+                        endpoint_id: cur,
+                        url: crule.url.clone(),
+                        apikey: crule.apikey.clone(),
+                        model: ptr.model, // 容灾指针自带 model（可递归容灾）
+                    };
+                    let g = gauge.try_admit(cur, 0).expect("limit=0 恒准入");
+                    match fail_once(&hop_t, &shared, &mut doc, &body, metrics, g, &mut last_in_bytes).await {
+                        Ok(resp) => {
+                            metrics.count_failover();
+                            return resp;
+                        }
+                        Err(Fail::Rejected(resp)) => return resp,
+                        Err(Fail::Unavailable(s2)) => last_fail = Some(s2),
+                    }
+                }
+                // ④.4 链尽 → 池下一目标（visited/预算随下一轮重新初始化）
+            }
+        }
+    }
+    // ⑤ 全池耗尽：恰一条兜底 record（tokens bytes/4、estimated、out_bytes=0、
+    //    in_bytes=最后一次尝试体长；failed-hop 字节不入账、错误体不分词、reqs 计请求）
+    metrics.record(&UsageRecord {
+        prompt_tokens: last_in_bytes / 4,
+        completion_tokens: Some(0),
+        total_tokens: last_in_bytes / 4,
+        in_bytes: last_in_bytes,
+        out_bytes: 0,
+        estimated: true,
+    });
+    // ⑥ 末位观察出响应：上游 5xx/429 原样透传，否则本地壳
+    exhaustion_shell(last_fail)
+}
+
+/// 单点失败分类（模块头 ⑤）：`fail_once` 本跳未获服务时的两路结局。
+enum Fail {
+    /// 暂不可用（连接败 / 头超时 / 上游 5xx / 上游 429 / 本地凭证非法）→ 可被池救。
+    Unavailable(ShellInfo),
+    /// 上游 4xx（非 429）：成品响应（已按透传路径落账）原样结束——不进池下一目标、
+    /// 不升档回退、不计 fallback。
+    Rejected(web::HttpResponse),
+}
+
+/// 链耗尽出口形态凭据（模块头 ⑥）：末位观察为上游错误体时逐字节原样透传，
+/// 否则按类别出本地壳。
+enum ShellInfo {
+    /// 上游 5xx/429：状态 + hop-strip 后响应头 + 整读体（只 log 不入账）。
+    Upstream { status: StatusCode, headers: Vec<(HeaderName, HeaderValue)>, body: Vec<u8> },
+    /// 头阶段超时（该跳独立窗到期）。
+    Timeout,
+    /// 连接失败。
+    Connect,
+    /// 本地凭证含头值非法字符（配置缺陷，可被池救）。
+    Credential,
+}
+
+/// 全跳共享的请求侧数据（一次抽取）：上游路径尾 + query + 预筛头集
+/// （已剔逐跳头 / Host / 客户端 Authorization）。
+struct SharedReq {
+    op: &'static str,
+    query: Option<String>,
+    headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+/// ⑥ 池耗尽出口：末位观察 = 上游 5xx/429 → 状态+头+体原样透传；否则本地壳
+/// （超时 504 / 凭证 500 / 连接败 502；None 防御态按连接败出壳）。
+fn exhaustion_shell(last: Option<ShellInfo>) -> web::HttpResponse {
+    match last {
+        Some(ShellInfo::Upstream { status, headers, body }) => {
+            let mut ob = web::HttpResponse::builder(status);
+            for (name, value) in headers {
+                ob.set_header(name, value);
+            }
+            ob.body(body)
+        }
+        Some(ShellInfo::Timeout) => shell(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("上游响应超时（504，头阶段 {:?} 窗）", header_timeout()),
+            "upstream_error",
+            "upstream_timeout",
+        ),
+        Some(ShellInfo::Credential) => shell(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "端点凭证含非法字符（500）".into(),
+            "api_error",
+            "invalid_credential",
+        ),
+        Some(ShellInfo::Connect) | None => shell(
+            StatusCode::BAD_GATEWAY,
+            "上游连接失败（502）".into(),
+            "upstream_error",
+            "upstream_connect",
+        ),
+    }
+}
+
+/// 单跳转发（模块头 ②.5/③/④/⑤/⑦/⑧）：model 按目标改写（容灾指针自带 model）→
+/// 整实体重序列化（CL 重算）→ Host 由目标 url authority → Authorization=Bearer 目标
+/// apikey（F2 V-1 纵深同前）→ 该跳独立头阶段窗 → 分类返回。
+/// `guard`：本跳在途准入守卫——SSE 随 [`SseBody`] 生命周期落、非流于整读完成点落、
+/// 一切失败路径随本函数返回立即落（三路径配平，模块头 ⑧）。
+/// `last_in_bytes`：本跳改写后体长（池耗尽兜底 record 的 in_bytes 凭据）。
+async fn fail_once(
+    target: &ResolvedTarget,
+    shared: &SharedReq,
+    doc: &mut serde_json::Map<String, Value>,
+    client_body: &[u8],
+    metrics: &Arc<Metrics>,
+    guard: pool::Guard,
+    last_in_bytes: &mut u64,
+) -> Result<web::HttpResponse, Fail> {
+    // ③ 每跳改写：model 换目标真实名；重序列化（紧凑形；整实体发送 → CL 由体量重算）
+    doc.insert("model".into(), Value::String(target.model.clone()));
+    let upstream_body = serde_json::to_string(doc).expect("Map 源自合法 JSON，序列化不失败");
+    let in_bytes = upstream_body.len() as u64;
+    *last_in_bytes = in_bytes;
+    // ②.5 上游 URL：base 去尾斜杠 + 剥 /v1 前缀的路径尾（防双缀）+ query 照蓝本拼接
+    let base = target.url.trim_end_matches('/');
+    let url = match &shared.query {
+        Some(q) => format!("{base}/{}?{q}", shared.op),
+        None => format!("{base}/{}", shared.op),
+    };
+    // ④ 共享 client + 头直拷（预筛集）+ Host/凭证按目标重建
+    let client = shared_client();
+    let mut rb = client.request(Method::POST, url.as_str());
+    for (name, value) in &shared.headers {
+        rb.headers_mut().append(name.clone(), value.clone());
+    }
+    // 上游 Host 恒由目标 url 的权威域派生（客户端 Host 不泄漏；SNI 由 ntex 按 URL 处理）
+    let authority = target
         .url
         .split_once("://")
         .map_or_else(String::new, |(_, rest)| rest.split('/').next().unwrap_or_default().to_string());
     if let Ok(hv) = HeaderValue::try_from(authority.as_str()) {
         rb.headers_mut().insert(HOST, hv);
     }
-    // apikey 头值纵深（F2 V-1）：store 校验（endpoint_add）+ load_from skip 已拒非法
-    // 字符，此处 match 兜住任意配置来路（含手编文件的窄窗）→ 中文 500 壳，热路径零 panic。
-    match HeaderValue::from_shared(Bytes::from(format!("Bearer {}", route.apikey))) {
-        Ok(hv) => rb.headers_mut().insert(AUTHORIZATION, hv),
-        Err(_) => {
-            return shell(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "端点凭证含非法字符（500）".into(),
-                "api_error",
-                "invalid_credential",
-            );
+    // apikey 头值纵深（F2 V-1）：store 校验 + load_from skip 已拒非法字符，此处
+    // match 兜住任意配置来路 → 本跳 Unavailable（凭证缺陷可被池救，模块头 ⑤）。
+    match HeaderValue::from_shared(Bytes::from(format!("Bearer {}", target.apikey))) {
+        Ok(hv) => {
+            rb.headers_mut().insert(AUTHORIZATION, hv);
         }
+        Err(_) => return Err(Fail::Unavailable(ShellInfo::Credential)),
     }
-    // ④' 头阶段超时窗 + ⑤ 错误映射
+    // ⑤ 该跳独立头阶段超时窗 + 错误映射
     let sent = tokio::time::timeout(header_timeout(), rb.send_body(Bytes::from(upstream_body.into_bytes()))).await;
     let res = match sent {
-        Err(_elapsed) => {
-            return shell(
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("上游响应超时（504，头阶段 {:?} 窗）", header_timeout()),
-                "upstream_error",
-                "upstream_timeout",
-            );
-        }
+        Err(_elapsed) => return Err(Fail::Unavailable(ShellInfo::Timeout)),
         Ok(Err(e)) if matches!(&*e, ClientError::Timeout) => {
-            return shell(StatusCode::GATEWAY_TIMEOUT, "上游响应超时（504）".into(), "upstream_error", "upstream_timeout");
+            return Err(Fail::Unavailable(ShellInfo::Timeout));
         }
-        Ok(Err(_)) => {
-            return shell(StatusCode::BAD_GATEWAY, "上游连接失败（502）".into(), "upstream_error", "upstream_connect");
-        }
+        Ok(Err(_)) => return Err(Fail::Unavailable(ShellInfo::Connect)),
         Ok(Ok(res)) => res,
     };
-    // ⑥ 响应：hop-strip 透传；4xx/5xx 原样不包裹；SSE → tee 直通；其余整读重发
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let upstream_headers = res.headers();
     let sse = upstream_headers
@@ -392,13 +589,15 @@ async fn relay_with(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
     let mut ob = web::HttpResponse::builder(status);
+    let mut kept: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for (name, value) in upstream_headers {
         if !is_hop_header(name.as_str()) {
             ob.set_header(name.clone(), value.clone());
+            kept.push((name.clone(), value.clone()));
         }
     }
-    if status.is_client_error() || status.is_server_error() {
-        // 上游自身错误：状态+体原样透传；计量按已观测字节兜底（错误体不作完成侧分词）。
+    // ⑤ Rejected：上游 4xx（非 429）→ 即停原样透传 + 既有透传落账路径一条
+    if status.is_client_error() && status.as_u16() != 429 {
         let resp_body = read_full(res.take_payload()).await;
         let out_bytes = resp_body.len() as u64;
         // TODO(attribution): 计量记录（透传/SSE 流终/整读三路 record）按 Bearer
@@ -410,9 +609,21 @@ async fn relay_with(
             in_bytes,
             out_bytes,
         );
-        state.openai_metrics.record(&rec);
-        return ob.body(resp_body);
+        metrics.record(&rec);
+        return Err(Fail::Rejected(ob.body(resp_body)));
     }
+    // ⑤ Unavailable：上游 5xx / 429 → 体整读只 log 不入账（failed-hop 字节不入账）
+    if status.is_server_error() || status.as_u16() == 429 {
+        let resp_body = read_full(res.take_payload()).await;
+        log::warn!(
+            "[relay] 上游暂不可用（可切换）: endpoint={} status={} body_bytes={}",
+            target.endpoint_id,
+            status.as_u16(),
+            resp_body.len()
+        );
+        return Err(Fail::Unavailable(ShellInfo::Upstream { status, headers: kept, body: resp_body }));
+    }
+    // ⑦ 获服务：SSE → tee 直通（guard 入 Account 随响应生命周期，流终/Drop 双路释放）
     if sse {
         if !res.headers().contains_key(CACHE_CONTROL) {
             ob.set_header(CACHE_CONTROL, "no-cache");
@@ -421,14 +632,20 @@ async fn relay_with(
             ob.set_header(X_ACCEL_BUFFERING, "no");
         }
         let tee = TeeParser::new(res.take_payload());
-        return ob.streaming(SseBody::new(tee, Arc::clone(&state.openai_metrics), body, in_bytes));
+        return Ok(ob.streaming(SseBody::new(
+            tee,
+            Arc::clone(metrics),
+            client_body.to_vec(),
+            in_bytes,
+            guard,
+        )));
     }
-    // 非流：整读重发（供 usage 提取）
+    // 非流：整读重发（供 usage 提取）；read_full 完成点即 guard 释放点
     let resp_body = read_full(res.take_payload()).await;
     let out_bytes = resp_body.len() as u64;
     let extracted = usage::extract_usage(&resp_body);
     let completion = if extracted.is_some() { None } else { completion_text_json(&resp_body) };
-    let prompt_text = if extracted.is_some() { String::new() } else { usage::prompt_side(&body) };
+    let prompt_text = if extracted.is_some() { String::new() } else { usage::prompt_side(client_body) };
     let rec = usage::resolve(
         extracted,
         &prompt_text,
@@ -436,17 +653,18 @@ async fn relay_with(
         in_bytes,
         out_bytes,
     );
-    state.openai_metrics.record(&rec);
-    ob.body(resp_body)
+    metrics.record(&rec);
+    drop(guard);
+    Ok(ob.body(resp_body))
 }
 
-/// POST `/v1/chat/completions` — 功能：中继到端点上游 `chat/completions`
-/// （主链 [`relay`]，改写/透传/计量语义见模块头 ①..⑨）。
-/// 请求：JSON 对象体 ≤2MB，`model`:str 必填（= 路由名，查表后改写为真实名，
-/// 其余字段透传）；query 原样拼接上游；客户端 Authorization 不透传、换配置键。
-/// 响应：上游状态+体透传（SSE tee 直通；上游 4xx/5xx 原样不包裹）；
-/// 代理生成错误走 OpenAI 中文壳：400 invalid_json/missing_model、413
-/// request_too_large、404 model_not_found、502 upstream_connect、504
+/// POST `/v1/chat/completions` — 功能：中继到端点池上游 `chat/completions`
+/// （主链 [`relay`]，池执行/升档/容灾/改写/透传/计量语义见模块头 ⓪..⑩）。
+/// 请求：JSON 对象体 ≤2MB，`model`:str 必填（= 路由名，每跳改写为目标真实名，
+/// 其余字段透传）；query 原样拼接上游；客户端 Authorization 不透传、逐跳换目标配置键。
+/// 响应：获服务 = 上游状态+体透传（SSE tee 直通）；上游 4xx（非429）即停透传；
+/// 全池耗尽 = 末位上游 5xx/429 原样透传或本地壳：400 invalid_json/missing_model、
+/// 413 request_too_large、404 model_not_found、502 upstream_connect、504
 /// upstream_timeout、500 invalid_credential（F2 V-1）、503 proxy_unavailable（降级）。
 async fn chat_completions(
     state: &AppState,
@@ -697,6 +915,7 @@ mod tests {
             proxy_spawner: None,
             openai,
             openai_metrics: Arc::new(Metrics::default()),
+            openai_loads: pool::LoadGauge::new(),
         };
         let svc = st.clone();
         let handle = web::HttpServer::new(async move |_| {
@@ -1100,6 +1319,7 @@ mod tests {
     async fn drop早断终账_流终已记Drop不重记() {
         // Drop 路径：消费两 chunk 即弃（客户端断连/上游早断的确定性替身）
         let m = Arc::new(Metrics::default());
+        let gauge = pool::LoadGauge::new();
         let parts: Vec<Result<Bytes, PayloadError>> =
             vec![Ok(Bytes::from(EV1)), Ok(Bytes::from(EV2)), Ok(Bytes::from(EV_USAGE)), Ok(Bytes::from(EV_DONE))];
         let mut body = SseBody::new(
@@ -1107,10 +1327,13 @@ mod tests {
             Arc::clone(&m),
             PROMPT_BODY.to_vec(),
             40,
+            gauge.try_admit(1, 0).expect("准入"),
         );
         assert!(body.next().await.is_some());
         assert!(body.next().await.is_some());
+        assert_eq!(gauge.active(1), 1, "在流期间 guard 占位在途");
         drop(body);
+        assert_eq!(gauge.active(1), 0, "Drop 路 guard 随 SseBody 释放");
         let t = m.totals();
         assert_eq!(t.reqs, 1, "Drop 路径必须终账");
         assert_eq!(t.estimated_count, 1, "中断且上游未报 usage → estimated");
@@ -1120,14 +1343,22 @@ mod tests {
         let m2 = Arc::new(Metrics::default());
         let parts2: Vec<Result<Bytes, PayloadError>> =
             vec![Ok(Bytes::from(EV1)), Ok(Bytes::from(EV2)), Ok(Bytes::from(EV_USAGE)), Ok(Bytes::from(EV_DONE))];
-        let mut b2 = SseBody::new(TeeParser::new(futures_util::stream::iter(parts2)), Arc::clone(&m2), PROMPT_BODY.to_vec(), 40);
+        let mut b2 = SseBody::new(
+            TeeParser::new(futures_util::stream::iter(parts2)),
+            Arc::clone(&m2),
+            PROMPT_BODY.to_vec(),
+            40,
+            gauge.try_admit(2, 0).expect("准入"),
+        );
         while b2.next().await.is_some() {}
         let t2 = m2.totals();
         assert_eq!(t2.reqs, 1);
         assert_eq!((t2.prompt_tokens, t2.completion_tokens, t2.total_tokens), (11, 7, 18), "流终 usage: {t2:?}");
         assert_eq!(t2.estimated_count, 0, "流终 usage 路径不标 estimated");
+        assert_eq!(gauge.active(2), 1, "流终后未 Drop 前仍占位（响应生命周期）");
         drop(b2);
         assert_eq!(m2.totals().reqs, 1, "流终已记 → Drop 不重记（幂等）");
+        assert_eq!(gauge.active(2), 0, "流终后 Drop 路 guard 释放（三路径配平①②）");
     }
 
     #[ntex::test]
@@ -1292,6 +1523,7 @@ mod tests {
             proxy_spawner: None,
             openai,
             openai_metrics: Arc::new(Metrics::default()),
+            openai_loads: pool::LoadGauge::new(),
         };
         (st, dir)
     }
@@ -1394,4 +1626,527 @@ srv = http.server.HTTPServer(('127.0.0.1', 0), H)
 print(srv.server_address[1], flush=True)
 srv.handle_request()
 "#;
+
+    #[ntex::test]
+    #[ignore = "真面 QA：双 python 假上游（18800 拒 / 18801 服务）+ 全量 App（手动/证据采集专用）"]
+    async fn qa_真面池切换_双python上游() {
+        use std::process::{Command, Stdio};
+        // python 假上游工厂：固定端口、状态码/体可配；就绪探测（connect/GET）不耗配额，
+        // 首个 POST 打 HIT 行作证 hits 后收尾退出。
+        const PY_FN: &str = "
+import http.server, sys, threading
+port, status, body = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].encode()
+done = threading.Event()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('content-length', 0)))
+        print('HIT ' + sys.argv[1] + ' ' + self.requestline, flush=True)
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.wfile.write(body)
+        done.set()
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(('127.0.0.1', port), H)
+while not done.is_set():
+    srv.handle_request()
+";
+        let (st, dir, handle) = serve("qa_pool", 18802, Some(empty_store())).await;
+        let store = st.openai.clone().expect("QA 装配含 store");
+        let mut ka = Command::new("python3")
+            .args(["-c", PY_FN, "18800", "503", "{\"first\":\"503\"}"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("python 上游A 启动");
+        let mut kb = Command::new("python3")
+            .args(["-c", PY_FN, "18801", "200", "{\"served\":\"second-upstream\"}"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("python 上游B 启动");
+        // 就绪轮询（有界 ≤5s）：两口 connect 成功
+        for _ in 0..100 {
+            let r = std::net::TcpStream::connect("127.0.0.1:18800").is_ok()
+                && std::net::TcpStream::connect("127.0.0.1:18801").is_ok();
+            if r {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let e1 = add_ep(&store, "http://127.0.0.1:18800/v1").await;
+        let e2 = add_ep(&store, "http://127.0.0.1:18801/v1").await;
+        route_pool(&store, "qa-gpt", &[(e1, "qa-real-1"), (e2, "qa-real-2")]).await;
+        let (code, head, body) = call(
+            18802,
+            "POST",
+            "/v1/chat/completions",
+            &[("Authorization", "Bearer qa-client-key".into())],
+            Some(r#"{"model":"qa-gpt","messages":[{"role":"user","content":"QA池切换"}]}"#),
+        );
+        println!("QA_REQ = POST /v1/chat/completions model=qa-gpt（池 [18800=503, 18801=200]）");
+        println!("QA_STATUS={code}");
+        println!("QA_HEAD={head}");
+        println!("QA_BODY={}", String::from_utf8_lossy(&body));
+        let snap = st.openai_metrics.snapshot();
+        println!(
+            "QA_METRICS totals={} upscale={} failover={} fallback={}",
+            serde_json::to_string(&snap.totals).expect("totals json"),
+            snap.totals.upscale_count,
+            snap.totals.failover_count,
+            snap.totals.fallback_count
+        );
+        // 上游 hits 凭据：两 python 进程 stdout HIT 行 + 收尾状态
+        let oa = ka.wait_with_output().expect("python A 收尾");
+        let ob = kb.wait_with_output().expect("python B 收尾");
+        println!(
+            "QA_UPSTREAM_A(18800/503) stdout={} exit_ok={}",
+            String::from_utf8_lossy(&oa.stdout).trim(),
+            oa.status.success()
+        );
+        println!(
+            "QA_UPSTREAM_B(18801/200) stdout={} exit_ok={}",
+            String::from_utf8_lossy(&ob.stdout).trim(),
+            ob.status.success()
+        );
+        assert_eq!(code, 200, "池切换：首个 503 应切次目标");
+        assert!(String::from_utf8_lossy(&body).contains("second-upstream"), "次目标体交付");
+        assert_eq!(st.openai_metrics.totals().reqs, 1, "恒一 record");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+        println!("QA_CLEANUP_DIR_REMOVED={}", !dir.exists());
+    }
+
+    // ────────────────────────── ④ 池执行器（Todo 2；端口带 18780–18830 [指令5]） ──────────────────────────
+
+    use crate::openai_proxy::EndpointPatch;
+
+    /// 只加端点（v2 默认字段），返回 id。
+    async fn add_ep(store: &Arc<RwLock<OpenaiStore>>, url: &str) -> u32 {
+        store.write().await.endpoint_add(url, CFG_KEY).expect("endpoint_add").id
+    }
+
+    /// 以 (端点id, 上游真实模型) 序对成池注册路由。
+    async fn route_pool(store: &Arc<RwLock<OpenaiStore>>, route: &str, targets: &[(u32, &str)]) {
+        let ts = targets
+            .iter()
+            .map(|(id, m)| RouteTarget { endpoint: *id, model: m.to_string() })
+            .collect();
+        store.write().await.route_add(route, ts).expect("route_add");
+    }
+
+    async fn patch_ep(store: &Arc<RwLock<OpenaiStore>>, id: u32, p: EndpointPatch) {
+        store.write().await.endpoint_update(id, &p).expect("endpoint_update");
+    }
+
+    fn ptr(endpoint: u32, model: &str) -> RouteTarget {
+        RouteTarget { endpoint, model: model.to_string() }
+    }
+
+    /// 在途读数收敛等待（有界轮询，非墙钟竞态断言）。
+    async fn wait_active(g: &pool::LoadGauge, ep: u32, want: u64, budget: Duration) -> bool {
+        let ticks = (budget.as_millis() as u32 / 50).max(1);
+        for _ in 0..ticks {
+            if g.active(ep) == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        g.active(ep) == want
+    }
+
+    #[ntex::test]
+    async fn 池切换_连接败首死次活_200且改写落次目标() {
+        let (b2, hits2, last2) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("pool_dead", 18780, Some(Arc::clone(&store))).await;
+        let d = add_ep(&store, &format!("http://127.0.0.1:{}/v1", dead_port())).await;
+        let a = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
+        route_pool(&store, "gpt-a", &[(d, "real-m"), (a, "real-m")]).await;
+        let (code, _, body) = call(18780, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(code, 200, "首目标连接败 → 池切换次目标服务: {text}");
+        assert!(text.contains(r#""model":"real-m""#), "次目标改写: {text}");
+        assert_eq!(hits2.load(AtomicOrdering::SeqCst), 1, "次目标恰一次承接");
+        let _ = &last2;
+        let t = st.openai_metrics.totals();
+        assert_eq!(t.reqs, 1, "池切换恒一 record");
+        assert_eq!((t.upscale_count, t.failover_count, t.fallback_count), (0, 0, 0), "池切换不触发三事件计数");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 池切换_头超时首静默次活_200() {
+        // 首跳静默上游（收连接 1s 后不响应即断）+ 500ms 注入窗 → 该跳头阶段超时；
+        // 窗被他用例并发复原的窄窗内退化为连接断（同为 Unavailable，切换结论不变）。
+        let (b1, hits1, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
+        let (b2, hits2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (_st, dir, handle) = serve("pool_timeout", 18781, Some(Arc::clone(&store))).await;
+        let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
+        let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
+        route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
+        set_header_timeout(Duration::from_millis(500));
+        let (code, _, body) = call(18781, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(code, 200, "{text}");
+        assert_eq!(hits1.load(AtomicOrdering::SeqCst), 0, "黑洞上游收连接不解析（首跳已尝试但无计数）");
+        assert_eq!(hits2.load(AtomicOrdering::SeqCst), 1, "超时跳过后次目标服务");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 池切换_上游500首败次活_200且败跳体不入账() {
+        let (b1, hits1, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-500", ..Default::default() });
+        let (b2, hits2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("pool_500", 18782, Some(Arc::clone(&store))).await;
+        let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
+        let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
+        route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
+        let (code, _, body) = call(18782, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(code, 200, "上游 5xx 可切换: {text}");
+        assert!(!text.contains("hop-500"), "败跳体不透传: {text}");
+        assert_eq!(hits1.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hits2.load(AtomicOrdering::SeqCst), 1);
+        let t = st.openai_metrics.totals();
+        assert_eq!(t.reqs, 1);
+        assert!(t.out_bytes > 0 && t.out_bytes < 500, "out_bytes 只计服务跳响应体（不含 hop-500）: {t:?}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 池切换_上游429触发切换_200() {
+        let (b1, hits1, _) = fake_upstream(FakeCfg { status: 429, body: b"slow-down", ..Default::default() });
+        let (b2, hits2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (_st, dir, handle) = serve("pool_429", 18783, Some(Arc::clone(&store))).await;
+        let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
+        let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
+        route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
+        let (code, _, _) = call(18783, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        assert_eq!(code, 200, "429 = Unavailable 可切换");
+        assert_eq!(hits1.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hits2.load(AtomicOrdering::SeqCst), 1, "429 后池切换次目标");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 上游5xx链尽原样透传_末跳体逐字节_单record兜底() {
+        const RAW: &[u8] = "上游503中文错误体".as_bytes();
+        let (b1, hits1, last) = fake_upstream(FakeCfg { status: 503, body: RAW, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("pool_503x", 18784, Some(Arc::clone(&store))).await;
+        let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
+        route_pool(&store, "gpt-a", &[(e1, "real-m")]).await;
+        let (code, _, body) = call(18784, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        assert_eq!(code, 503, "末观察=上游 5xx → 原样透传");
+        assert_eq!(body, RAW, "末跳体逐字节原样（不被壳包裹）");
+        let t = st.openai_metrics.totals();
+        assert_eq!(t.reqs, 1, "耗尽未服务 = 恰一条 record");
+        assert_eq!(t.out_bytes, 0, "错误体不计 out_bytes");
+        assert_eq!(t.estimated_count, 1, "tokens 走 bytes/4 兜底 → estimated");
+        let seen = last.lock().expect("假上游锁").clone();
+        let seg = seg4(&seen);
+        let cl: u64 = seg[2].parse().expect("上游收 CL 数字");
+        assert_eq!(t.in_bytes, cl, "in_bytes = 最后一次尝试体长（= 上游所见 CL）");
+        assert_eq!(hits1.load(AtomicOrdering::SeqCst), 1);
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 升档成员回400即停透传_不回退基座_不计fallback() {
+        // [指令7] Rejected 语义钉死：探测成员 4xx = 即停原样透传，基座不再发。
+        const RAW: &[u8] = r#"{"error":{"message":"上游拒了"}}"#.as_bytes();
+        let (bh, _, _) = fake_upstream(FakeCfg { status: 400, body: RAW, ..Default::default() });
+        let (bb, hitsb, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("ups_400", 18785, Some(Arc::clone(&store))).await;
+        let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
+        patch_ep(&store, base, EndpointPatch { upscale: Some(vec![vec![ptr(hi, "pro")]]), ..Default::default() }).await;
+        route_pool(&store, "gpt-a", &[(base, "real-m")]).await;
+        let (code, _, body) = call(18785, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        assert_eq!(code, 400, "升档成员 4xx = Rejected 即停");
+        assert_eq!(body, RAW, "原样透传");
+        assert_eq!(hitsb.load(AtomicOrdering::SeqCst), 0, "基座不再发");
+        let t = st.openai_metrics.totals();
+        assert_eq!((t.fallback_count, t.upscale_count), (0, 0), "Rejected 不计 fallback/upscale");
+        assert_eq!(t.reqs, 1, "透传落账路径一条（不变）");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 升档空闲优先_升档服务_upscale_count一() {
+        let (bh, hits_h, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("ups_idle", 18786, Some(Arc::clone(&store))).await;
+        let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
+        patch_ep(&store, base, EndpointPatch { upscale: Some(vec![vec![ptr(hi, "pro")]]), ..Default::default() }).await;
+        route_pool(&store, "gpt-a", &[(base, "real-m")]).await;
+        let (code, _, body) = call(18786, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(code, 200);
+        assert!(text.contains(r#""model":"pro""#), "升档成员按自带 model 改写: {text}");
+        assert_eq!(hits_h.load(AtomicOrdering::SeqCst), 1, "空闲升档即走高档");
+        assert_eq!(hits_b.load(AtomicOrdering::SeqCst), 0, "升档成功基座不转发");
+        let t = st.openai_metrics.totals();
+        assert_eq!((t.upscale_count, t.fallback_count, t.reqs), (1, 0, 1), "升档成功计 upscale、不计 fallback");
+        assert!(wait_active(&st.openai_loads, hi, 0, Duration::from_millis(3000)).await, "响应完成后 guard 释放");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 升档满员_走基座_fallback_count一() {
+        let (bh, hits_h, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("ups_busy", 18787, Some(Arc::clone(&store))).await;
+        let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
+        patch_ep(
+            &store,
+            base,
+            EndpointPatch { upscale: Some(vec![vec![ptr(hi, "pro")]]), ..Default::default() },
+        )
+        .await;
+        patch_ep(&store, hi, EndpointPatch { active_limit: Some(1), ..Default::default() }).await;
+        route_pool(&store, "gpt-a", &[(base, "real-m")]).await;
+        // 外部占位把升档成员灌满（同 AppState gauge，服务端所见即此 Arc）
+        let pre = st.openai_loads.try_admit(hi, 1).expect("预占升档成员");
+        let (code, _, body) = call(18787, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(code, 200);
+        assert!(text.contains(r#""model":"real-m""#), "基座按目标 model 改写: {text}");
+        assert_eq!(hits_h.load(AtomicOrdering::SeqCst), 0, "满员成员不受闸试发");
+        assert_eq!(hits_b.load(AtomicOrdering::SeqCst), 1, "退回基座强发");
+        let t = st.openai_metrics.totals();
+        assert_eq!((t.fallback_count, t.upscale_count, t.reqs), (1, 0, 1), "退回计 fallback 恰一次、恒一 record");
+        drop(pre);
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 升档成员全503_退基座_败跳guard即落() {
+        let (bh, hits_h, _) = fake_upstream(FakeCfg { status: 503, body: b"hi-503", ..Default::default() });
+        let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("ups_503", 18787 + 1, Some(Arc::clone(&store))).await;
+        let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
+        patch_ep(&store, base, EndpointPatch { upscale: Some(vec![vec![ptr(hi, "pro")]]), ..Default::default() }).await;
+        route_pool(&store, "gpt-a", &[(base, "real-m")]).await;
+        let (code, _, _) = call(18788, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        assert_eq!(code, 200, "升档败 → 基座服务");
+        assert_eq!(hits_h.load(AtomicOrdering::SeqCst), 1, "升档成员被试发过一次");
+        assert_eq!(hits_b.load(AtomicOrdering::SeqCst), 1);
+        let t = st.openai_metrics.totals();
+        assert_eq!((t.fallback_count, t.upscale_count, t.reqs), (1, 0, 1));
+        assert!(wait_active(&st.openai_loads, hi, 0, Duration::from_millis(3000)).await, "Unavailable 跳 guard 即时释放（三路径配平③）");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn SSE升档在途占用_慢流中active一_终后归零() {
+        let (bh, _, _) = fake_upstream(FakeCfg {
+            sse_parts: Some(vec![EV1.to_vec(), EV_DONE.to_vec()]),
+            hold_after: Some(Duration::from_millis(900)), // 慢流窗：断言在途占用的确定性区间
+            ..Default::default()
+        });
+        let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("ups_sse", 18789, Some(Arc::clone(&store))).await;
+        let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
+        patch_ep(&store, base, EndpointPatch { upscale: Some(vec![vec![ptr(hi, "pro")]]), ..Default::default() }).await;
+        route_pool(&store, "gpt-a", &[(base, "real-m")]).await;
+        let req_body = r#"{"model":"gpt-a","stream":true,"messages":[]}"#;
+        let mut s = TcpStream::connect(("127.0.0.1", 18789)).expect("连接");
+        s.set_read_timeout(Some(Duration::from_millis(5000))).ok();
+        s.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req_body}",
+                req_body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("发送");
+        let mut buf = [0u8; 8192];
+        let n = s.read(&mut buf).expect("首块到达");
+        assert!(n > 0, "出头即有字节");
+        assert_eq!(st.openai_loads.active(hi), 1, "慢流在途期间升档端点占用恰 1（含 SSE 全程）");
+        while s.read(&mut buf).unwrap_or(0) > 0 {} // 读完至上游收尾断连
+        assert_eq!(hits_b.load(AtomicOrdering::SeqCst), 0, "升档成功基座不转发");
+        let t = st.openai_metrics.totals();
+        assert_eq!((t.upscale_count, t.reqs), (1, 1));
+        assert!(wait_active(&st.openai_loads, hi, 0, Duration::from_millis(4000)).await, "流终后 guard 释放归零");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 环容灾ABA_visited第二跳止_不重试基座() {
+        let (ba, hits_a, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-A", ..Default::default() });
+        let (bb, hits_b, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-B", ..Default::default() });
+        let store = empty_store();
+        let (_st, dir, handle) = serve("fo_ring", 18790, Some(Arc::clone(&store))).await;
+        let a = add_ep(&store, &format!("http://127.0.0.1:{ba}/v1")).await;
+        let b = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        patch_ep(&store, a, EndpointPatch { failover: Some(Some(ptr(b, "fb"))), ..Default::default() }).await;
+        patch_ep(&store, b, EndpointPatch { failover: Some(Some(ptr(a, "fb"))), ..Default::default() }).await;
+        route_pool(&store, "gpt-a", &[(a, "real-m")]).await;
+        let (code, _, body) = call(18790, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        assert_eq!(code, 500, "链尽末观察（B 的 5xx）原样透传");
+        assert_eq!(body, b"hop-B".to_vec(), "末跳体逐字节");
+        assert_eq!(hits_a.load(AtomicOrdering::SeqCst), 1, "A 只走基座一次（第 2 跳指回 A 由 visited 止环）");
+        assert_eq!(hits_b.load(AtomicOrdering::SeqCst), 1, "B 承接一跳");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 五端点链_hops四触顶止于E_F不可达() {
+        let (ba, ha, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-A", ..Default::default() });
+        let (bb, hb, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-B", ..Default::default() });
+        let (bc, hc, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-C", ..Default::default() });
+        let (bd, hd, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-D", ..Default::default() });
+        let (be, he, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-E", ..Default::default() });
+        let (bf, hf, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-F", ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("fo_chain5", 18791, Some(Arc::clone(&store))).await;
+        let mut eps = Vec::new();
+        for p in [ba, bb, bc, bd, be, bf] {
+            eps.push(add_ep(&store, &format!("http://127.0.0.1:{p}/v1")).await);
+        }
+        for pair in eps.iter().zip(eps.iter().skip(1)) {
+            patch_ep(&store, *pair.0, EndpointPatch { failover: Some(Some(ptr(*pair.1, "fb"))), ..Default::default() }).await;
+        }
+        patch_ep(&store, eps[0], EndpointPatch { failover_hops: Some(4), ..Default::default() }).await;
+        route_pool(&store, "gpt-a", &[(eps[0], "real-m")]).await;
+        let (code, _, body) = call(18791, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        assert_eq!(code, 503, "链尽止于 E → 末观察（E 的 503）原样透传");
+        assert_eq!(body, b"hop-E".to_vec(), "止于 E：末跳体是 E 而非 F");
+        for (h, name) in [(&ha, "A"), (&hb, "B"), (&hc, "C"), (&hd, "D"), (&he, "E")] {
+            assert_eq!(h.load(AtomicOrdering::SeqCst), 1, "{name} 恰一跳");
+        }
+        assert_eq!(hf.load(AtomicOrdering::SeqCst), 0, "hops=4 触顶：F 不可达");
+        assert_eq!(st.openai_metrics.totals().failover_count, 0, "链上无服务跳不计 failover");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 容灾指针用自带model改写_真实回源名可观测() {
+        let (ba, _, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-A", ..Default::default() });
+        let (bb, hb, last) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("fo_model", 18792, Some(Arc::clone(&store))).await;
+        let a = add_ep(&store, &format!("http://127.0.0.1:{ba}/v1")).await;
+        let b = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        patch_ep(
+            &store,
+            a,
+            EndpointPatch { failover: Some(Some(ptr(b, "real-back-model"))), ..Default::default() },
+        )
+        .await;
+        route_pool(&store, "gpt-a", &[(a, "real-m")]).await;
+        let (code, _, body) = call(18792, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(code, 200);
+        assert!(text.contains(r#""model":"real-back-model""#), "容灾跳用指针自带 model: {text}");
+        assert!(!text.contains(r#""model":"real-m""#), "旧目标名不残留: {text}");
+        assert_eq!(hb.load(AtomicOrdering::SeqCst), 1);
+        let t = st.openai_metrics.totals();
+        assert_eq!((t.failover_count, t.reqs), (1, 1), "failover 跳成功承接计一次、恒一 record");
+        let _ = last;
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 混合失败链_终壳502或504_type上游错误_单record兜底() {
+        let (b1, _, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("pool_mix", 18793, Some(Arc::clone(&store))).await;
+        let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
+        let e2 = add_ep(&store, &format!("http://127.0.0.1:{}/v1", dead_port())).await;
+        route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
+        set_header_timeout(Duration::from_millis(500));
+        let (code, _, body) = call(18793, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!([502, 504].contains(&code), "混合失败终壳 ∈{{502,504}}: {code} {text}");
+        assert!(text.contains(r#""type":"upstream_error""#), "{text}");
+        let t = st.openai_metrics.totals();
+        assert_eq!(t.reqs, 1, "全链耗尽恒一 record");
+        assert_eq!(t.out_bytes, 0, "未获服务 out_bytes=0");
+        assert_eq!(t.estimated_count, 1, "bytes/4 兜底 estimated");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn SSE出头断流不回退_透传加estimated_无二次hits() {
+        let (b1, h1, _) = fake_upstream(FakeCfg {
+            sse_parts: Some(vec![EV1.to_vec()]), // 无 usage 无 [DONE] 即断 = 出头断流
+            ..Default::default()
+        });
+        let (b2, h2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("sse_break", 18794, Some(Arc::clone(&store))).await;
+        let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
+        let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
+        route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
+        let (code, head, body) = call(18794, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a","stream":true}"#));
+        assert_eq!(code, 200, "出头后断流 = 直通收尾，不改状态码");
+        assert!(head.contains("text/event-stream"), "SSE 头透传: {head}");
+        assert_eq!(body, EV1, "首块字节原样交付（不重放不补壳）");
+        assert_eq!(h1.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(h2.load(AtomicOrdering::SeqCst), 0, "SSE 出头后不回退池下一目标");
+        let t = st.openai_metrics.totals();
+        assert_eq!(t.reqs, 1);
+        assert_eq!(t.out_bytes, EV1.len() as u64);
+        assert_eq!(t.estimated_count, 1, "未见 [DONE] 且无 usage → 完成侧不完整必标 estimated");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 池切换单record_out_bytes为服务跳体长() {
+        const OK: &[u8] = br#"{"choices":[{"message":{"content":"ok"}}]}"#;
+        let (b1, h1, _) = fake_upstream(FakeCfg { status: 502, body: b"hop-502", ..Default::default() });
+        let (b2, h2, _) = fake_upstream(FakeCfg { body: OK, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("pool_rec", 18795, Some(Arc::clone(&store))).await;
+        let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
+        let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
+        route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
+        let (code, _, body) = call(18795, "POST", "/v1/chat/completions", &[], Some(std::str::from_utf8(PROMPT_BODY).unwrap()));
+        assert_eq!(code, 200);
+        assert_eq!(body, OK, "服务跳体交付");
+        assert_eq!(h1.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(h2.load(AtomicOrdering::SeqCst), 1);
+        let t = st.openai_metrics.totals();
+        assert_eq!(t.reqs, 1, "首跳 502 次跳 200：reqs 计请求不計尝试");
+        assert_eq!(t.out_bytes, OK.len() as u64, "out_bytes = 服务跳体长（首跳错误体不入账）");
+        assert_eq!(t.estimated_count, 0, "服务跳文本可分词 → 不 estimated");
+        assert!(t.completion_tokens > 0);
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

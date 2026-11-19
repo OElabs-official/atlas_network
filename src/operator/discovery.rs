@@ -435,4 +435,43 @@ mod tests {
             "退出组播组应成功"
         );
     }
+
+    /// 轻量 AppState（仅 my_announce 读 identity；其余字段占位不落盘）。
+    fn test_state() -> AppState {
+        let dir = prelude::project_dir();
+        AppState {
+            identity: prelude::Identity { identity: "s25u".to_string() },
+            peers: fresh_table(),
+            forwards: Arc::new(tokio::sync::Mutex::new(
+                crate::port_forwards::Forwards::new_with_path(dir.join("disc_selftest.json")),
+            )),
+            proxies: None,
+            domains: Arc::new(crate::http_proxy::domain::DomainStore::new(
+                dir.join("selftest_certs"),
+                dir.join("selftest_ssldomain.json"),
+                dir.join("selftest_selfsign.sh"),
+            )),
+            proxy_spawner: None,
+            openai: None,
+            openai_metrics: Arc::new(crate::openai_proxy::metrics::Metrics::default()),
+            openai_loads: crate::openai_proxy::pool::LoadGauge::new(),
+        }
+    }
+
+    #[test]
+    fn my_announce_双口齐报() {
+        let a = my_announce(&test_state(), true);
+        let base = prelude::base_ports();
+        assert_eq!(a.port, base.http, "http 口照常自报");
+        assert_eq!(a.https_port, base.https, "https 口须随双监听装配上报");
+    }
+
+    #[test]
+    fn 旧版信标缺https_port字段反序列化为0() {
+        // 旧版载荷无 https_port 键 → serde 缺省 0（对端未上报），其余字段照旧
+        let legacy = r#"{"program":"org.oelabs.atlas_network","version":"0.1.0","identity":"x","port":1026,"reply":true,"address":""}"#;
+        let a: Announce = serde_json::from_str(legacy).expect("旧版信标须可反序列化");
+        assert_eq!(a.https_port, 0);
+        assert_eq!(a.port, 1026);
+    }
 }
