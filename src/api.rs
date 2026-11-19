@@ -24,7 +24,7 @@
 //! | `/v1/completions` ★       | POST   | 同上（上游路径尾 = `completions`） |
 //! | `/v1/embeddings` ★        | POST   | 同上（上游路径尾 = `embeddings`） |
 //! | `/openai`                 | GET    | 无请求体 → 200 脱敏 v2 视图 `{"endpoints":[{id,url,apikey,active_limit,failover_hops,failover,upscale}],"routes":{名:{"targets":[..]}}}`（降级同形空态） |
-//! | `/openai/endpoint/add`    | POST   | v2 `{"url","apikey","active_limit"?,"failover_hops"?,"failover"?:{endpoint,model}|null,"upscale"?:[[{endpoint,model}]]}`（可选缺/null=默认；形错=400）→ 200 脱敏快照 / 400 / 503（OpenAI 壳；Bytes 手解码，非 JSON 对象亦 400 中文壳） |
+//! | `/openai/endpoint/add`    | POST   | v2 `{"url","apikey","active_limit"?,"failover_hops"?,"failover"?:{endpoint,model}|null,"upscale"?:[[{endpoint,model}]]}`（可选缺/null=默认；形错=400）→ 200 脱敏快照 / 400 / 404（failover/upscale 悬空引用）/ 503（OpenAI 壳；Bytes 手解码，非 JSON 对象亦 400 中文壳） |
 //! | `/openai/endpoint/update` | POST   | `{"id","active_limit"?,"failover_hops"?,"upscale"?(null=清空),"failover"?(null=清除)}`（缺=不改；url/apikey 不可改，删除重加为已知限制）→ 200 脱敏快照 / 400 / 404 / 503 |
 //! | `/openai/endpoint/remove` | POST   | `{"id":u32}` → 200 脱敏快照 / 400 被引用（列全部引用方）/ 404 不存在 / 503 |
 //! | `/openai/route/add`       | POST   | v2 `{"route"|"name","targets":[{"endpoint":u32,"model":str}]}`（整池 ≥1）→ 200 脱敏快照 / 400（含 v1 旧形无 targets）/ 404 / 503 |

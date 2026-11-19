@@ -94,8 +94,9 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 头阶段超时窗（毫秒）：生产 = 30s；测试经 [`set_header_timeout`] 注入短窗。
-/// 全局单窗（镜像 proxy.rs `TlsSpawner::with_timeout` 语义）；假上游均为进程内
-/// 环回、头阶段毫秒级，短窗注入不干扰其余并发用例。
+/// 全局单窗（镜像 proxy.rs `TlsSpawner::with_timeout` 语义）；窗改是进程级共享态，
+/// 注入用例（set→call→reset）一律经测试面 `window_lock()` 全程序列化，防窗泄漏 /
+/// 复原互踩打进并发用例（f3 收口：并行 harness 下曾观测跨用例串扰 flake）。
 static HEADER_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_HEADER_TIMEOUT.as_millis() as u64);
 
 /// 注入头阶段超时窗（测试面；504 用例驱动，无需墙钟竞态）。
@@ -760,6 +761,15 @@ mod tests {
         b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n";
     const EV_DONE: &[u8] = b"data: [DONE]\n\n";
 
+    /// 窗改用例的过程级锁（f3 收口）：`HEADER_TIMEOUT_MS` 是进程级单窗，并行 harness
+    /// 允许他用例在 set→call 间读到短窗或被并发复原互踩。所有改窗用例全程持有本锁，
+    /// set→call→reset 全序列化。tokio 异步锁：跨 await 持锁是本用例的常态（全程持有），
+    /// 且无中毒态——持锁者 panic 由 Guard::Drop 放锁，序列化语义自愈。
+    async fn window_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        static WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        WINDOW.lock().await
+    }
+
     fn fixture_sse() -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(EV1);
@@ -1117,6 +1127,7 @@ mod tests {
 
     #[ntex::test]
     async fn 注入300ms窗_静默上游504壳() {
+        let _w = window_lock().await;
         let (be, _, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
         let store = empty_store();
         let (_st, dir, handle) = serve("timeout", 18745, Some(Arc::clone(&store))).await;
@@ -1782,8 +1793,9 @@ while not done.is_set():
 
     #[ntex::test]
     async fn 池切换_头超时首静默次活_200() {
-        // 首跳静默上游（收连接 1s 后不响应即断）+ 500ms 注入窗 → 该跳头阶段超时；
-        // 窗被他用例并发复原的窄窗内退化为连接断（同为 Unavailable，切换结论不变）。
+        // 首跳静默上游（收连接 1s 后不响应即断）+ 500ms 注入窗 → 该跳头阶段超时。
+        // 全程持窗锁且收尾复原（f3 收口）：500ms 短窗不再泄漏给并发/后继用例。
+        let _w = window_lock().await;
         let (b1, hits1, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
         let (b2, hits2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
         let store = empty_store();
@@ -1793,6 +1805,7 @@ while not done.is_set():
         route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
         set_header_timeout(Duration::from_millis(500));
         let (code, _, body) = call(18781, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        reset_header_timeout();
         let text = String::from_utf8_lossy(&body).to_string();
         assert_eq!(code, 200, "{text}");
         assert_eq!(hits1.load(AtomicOrdering::SeqCst), 0, "黑洞上游收连接不解析（首跳已尝试但无计数）");
@@ -2080,7 +2093,40 @@ while not done.is_set():
     }
 
     #[ntex::test]
+    async fn 容灾指针单record_out_bytes为服务跳体长_502体不入账() {
+        // 容灾指针链（route 单目标 + failover 指针）的终账形：首跳 502 / 次跳 200 →
+        // 恒一 record、out_bytes = 服务跳体长（502 错误体不入账）。与池链同形用例
+        // （池切换单record）互补：指针链此前只钉了 failover_count/reqs，缺 out_bytes 轴。
+        const OK: &[u8] = br#"{"choices":[{"message":{"content":"ok"}}]}"#;
+        let (ba, _, _) = fake_upstream(FakeCfg { status: 502, body: b"hop-502", ..Default::default() });
+        let (bb, _, _) = fake_upstream(FakeCfg { body: OK, ..Default::default() });
+        let store = empty_store();
+        let (st, dir, handle) = serve("fo_rec", 18796, Some(Arc::clone(&store))).await;
+        let a = add_ep(&store, &format!("http://127.0.0.1:{ba}/v1")).await;
+        let b = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
+        patch_ep(
+            &store,
+            a,
+            EndpointPatch { failover: Some(Some(ptr(b, "real-m"))), ..Default::default() },
+        )
+        .await;
+        route_pool(&store, "gpt-a", &[(a, "real-m")]).await;
+        let (code, _, body) = call(18796, "POST", "/v1/chat/completions", &[], Some(std::str::from_utf8(PROMPT_BODY).unwrap()));
+        assert_eq!(code, 200);
+        assert_eq!(body, OK, "服务跳体交付");
+        let t = st.openai_metrics.totals();
+        assert_eq!(t.reqs, 1, "容灾链恒一 record（计请求不计尝试）");
+        assert_eq!(t.failover_count, 1, "容灾跳成功承接计一次");
+        assert_eq!(t.out_bytes, OK.len() as u64, "out_bytes = 服务跳体长（502 错误体不入账）");
+        assert_eq!(t.estimated_count, 0, "服务跳文本可分词 → 不 estimated");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
     async fn 混合失败链_终壳502或504_type上游错误_单record兜底() {
+        // 全程持窗锁且收尾复原（f3 收口）：与其余改窗用例全序列化，短窗不外漏。
+        let _w = window_lock().await;
         let (b1, _, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
         let store = empty_store();
         let (st, dir, handle) = serve("pool_mix", 18793, Some(Arc::clone(&store))).await;
@@ -2089,6 +2135,7 @@ while not done.is_set():
         route_pool(&store, "gpt-a", &[(e1, "real-m"), (e2, "real-m")]).await;
         set_header_timeout(Duration::from_millis(500));
         let (code, _, body) = call(18793, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
+        reset_header_timeout();
         let text = String::from_utf8_lossy(&body).to_string();
         assert!([502, 504].contains(&code), "混合失败终壳 ∈{{502,504}}: {code} {text}");
         assert!(text.contains(r#""type":"upstream_error""#), "{text}");

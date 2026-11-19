@@ -603,7 +603,9 @@ impl OpenaiStore {
         if let Some(new) = new_name
             && new.trim() != name
             && !new.trim().is_empty()
-            && self.routes.contains_key(new)
+            && self.routes.contains_key(new.trim())
+        // 查重对 trim 后键比对（与下方 insert 的 new.trim() 同形）：带 padding 的
+        // 改名（" b "）对既存路由 "b" 必拒「已存在」，不得静默覆写对方池。
         {
             return Err(format!("路由 {new} 已存在"));
         }
@@ -1413,6 +1415,27 @@ mod tests {
         st.route_update("new", Some("fin"), Some(vec![target(b.id, "m-z")])).expect("双操作");
         let st2 = OpenaiStore::load_from(path.clone());
         assert_eq!(st2.view().routes["fin"].targets, vec![target(b.id, "m-z")]);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn route_update带padding改名撞现存键拒已存在_不静默覆写() {
+        // T3 护栏：查重与 insert 同形（都按 trim 后键）——" b " 撞既存路由 "b" 必拒
+        // 「已存在」；此前按裸名查重会跳过闸、insert 静默替换对方池。
+        let path = selftest_path("route_update_pad");
+        fs::remove_file(&path).ok();
+        let mut st = OpenaiStore::load_from(path.clone());
+        let a = st.endpoint_add("http://a/", "kkkkkkkkkk").expect("a");
+        let b = st.endpoint_add("http://b/", "kkkkkkkkkk").expect("b");
+        st.route_add("src", vec![target(a.id, "m-a")]).expect("r");
+        st.route_add("b", vec![target(b.id, "m-b")]).expect("r2");
+        assert!(st.route_update("src", Some(" b "), None).unwrap_err().contains("已存在"));
+        let v = st.view();
+        assert!(v.routes.contains_key("src") && v.routes.contains_key("b"), "撞名拒后不动表");
+        assert_eq!(v.routes["b"].targets, vec![target(b.id, "m-b")], "b 池未被覆写");
+        // 对照：不撞名的带 padding 改名照常放行，落 trim 后键（既有语义不动）。
+        st.route_update("src", Some(" pad "), None).expect("不撞 padding 名放行");
+        assert!(!st.view().routes.contains_key("src") && st.view().routes.contains_key("pad"));
         fs::remove_file(&path).ok();
     }
 

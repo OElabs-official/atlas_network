@@ -357,9 +357,12 @@ impl<S> TeeParser<S> {
     }
 
     /// 事件级 marker 门控：组包后的事件字节自包含（跨块分裂免疫），
-    /// 无 `delta`/`[DONE]` 字节的事件（keepalive、usage 事件等）零解析直弃。
+    /// 无 `delta` 行、也无 `data: [DONE]` 行的事件（keepalive、usage 事件等）零解析直弃。
     fn handle_event(&mut self, ev: &[u8]) {
-        if contains_marker(ev, b"[DONE]") {
+        if event_done_line(ev) {
+            // done 判据 = 存在整 payload 为 `[DONE]` 的 data: 行（[DONE]-line），
+            // 非事件内任意子串——delta 内容回显 "[DONE]" 字样不得假终账
+            // （finalized 闩会吞掉其后真正到达的 usage 末块）。
             // usage 事件恒先于 [DONE] 到达 → 此刻尾缓冲已含末块。
             self.done = true;
             self.finalize_usage();
@@ -473,6 +476,16 @@ fn update_carry(carry: &mut [u8; CARRY], carry_len: &mut usize, chunk: &[u8]) {
     *carry_len = n - start;
 }
 
+/// 事件含 `[DONE]` data 行判据：某行（行首可带空白）以 `data:` 起头且其后整段
+/// 载荷 trim 后恰为 `[DONE]`（`data:[DONE]` / `data: [DONE]` 均算）。整行整载荷比对
+/// → delta JSON 内容里的 "[DONE]" 子串（嵌套在 `{...}` 载荷中部）天然不命中。
+fn event_done_line(ev: &[u8]) -> bool {
+    ev.split(|&b| b == b'\n').any(|line| {
+        <[u8]>::strip_prefix(trim_ascii(line), b"data:")
+            .is_some_and(|rest| trim_ascii(rest) == b"[DONE]")
+    })
+}
+
 fn trim_ascii(b: &[u8]) -> &[u8] {
     let Some(start) = b.iter().position(|c| !c.is_ascii_whitespace()) else {
         return b;
@@ -510,6 +523,7 @@ mod tests {
         text: Option<String>,
         fallback: bool,
         bytes: u64,
+        done: bool,
     }
 
     async fn drive(chunks: Vec<Vec<u8>>) -> Drive {
@@ -527,6 +541,7 @@ mod tests {
             text: tee.completion_text().map(str::to_owned),
             fallback: tee.bytes_fallback(),
             bytes: tee.bytes_out(),
+            done: tee.saw_done(),
         }
     }
 
@@ -611,6 +626,47 @@ mod tests {
                 assert!(tee.usage().is_some(), "[DONE] 块处理完即已终账");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tee_delta回显DONE字样不假终账_后续真usage不丢() {
+        // T4 收窄回归：delta 内容回显 "[DONE]" 子串不得触发 done/finalized 闩。
+        // 分块钉死旧缺陷形：块1 = 回显事件（无 "usage" 字面量、无 data:[DONE] 行）——
+        // 旧事件级 contains 判定会在此假终账（闩死 finalize_usage），块2 的真 usage
+        // 事件便再也进不了账；收窄后 done 只由整载荷 data:[DONE] 行置起。
+        let ev_echo = "data: {\"choices\":[{\"delta\":{\"content\":\"see [DONE] below\"},\"index\":0}]}\n\n";
+        let rest = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
+        let d = drive(vec![ev_echo.as_bytes().to_vec(), rest.as_bytes().to_vec()]).await;
+        assert_eq!(
+            d.usage,
+            Some(UsageExtract { prompt_tokens: 3, completion_tokens: Some(4), total_tokens: 7 }),
+            "回显早闩不得吞后续真 usage"
+        );
+        assert!(d.done, "块2 尾部真 data: [DONE] 事件仍须置 done");
+        assert_eq!(d.text.as_deref(), Some("see [DONE] below"), "回显 delta 直通累积无损");
+        // 裸 [DONE]（无空格形）同判据命中：done 置位不依赖 data: 后空白。
+        let bare = drive(vec![b"data:[DONE]\n\n".to_vec()]).await;
+        assert!(bare.done, "裸 data:[DONE] 事件仍置 done");
+    }
+
+    #[tokio::test]
+    async fn tee_delta回显DONE后截流_不置done消费侧按断流estimated() {
+        // 回显事件后流直接截断（无真 [DONE]、无 usage）：done 必为 false——
+        // relay SseBody::finalize 据 !saw_done 强标 estimated（消费侧语义，
+        // relay 面由 SSE出头断流不回退… 用例钉死），此处钉住判据输入本身。
+        let fx = "data: {\"choices\":[{\"delta\":{\"content\":\"marker [DONE] echoed\"},\"index\":0}]}\n\n";
+        let d = drive(vec![fx.as_bytes().to_vec()]).await;
+        assert!(!d.done, "delta 内容 [DONE] 子串不得假置 done");
+        assert!(d.usage.is_none(), "无 usage 末块即 None");
+        let rec = resolve(
+            d.usage,
+            "hi",
+            CompletionSide { text: d.text.as_deref(), bytes: d.bytes },
+            2,
+            d.bytes,
+        );
+        assert!(!rec.estimated, "tokenizer 在场本函数不标（estimated 由消费侧按 !done 强标）");
+        assert_eq!(rec.completion_tokens, token_count("marker [DONE] echoed"));
     }
 
     #[tokio::test]
