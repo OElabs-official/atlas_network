@@ -198,10 +198,8 @@ async fn proxy_handler(
     req: web::HttpRequest,
     mut payload: web::types::Payload,
 ) -> web::HttpResponse {
-    if be.auth {
-        if let Some(resp) = rule_gate(be.auth_cfg, &req, &mut payload).await {
-            return resp;
-        }
+    if be.auth && let Some(resp) = rule_gate(be.auth_cfg, &req, &mut payload).await {
+        return resp;
     }
     if req.headers().contains_key(header::UPGRADE) {
         // 合法 ws 握手（GET + Upgrade: websocket + Connection: upgrade + v13 + key）才放行
@@ -478,6 +476,9 @@ async fn ws_keepalive(front: WsSink, keepalive: Rc<Keepalive>) {
     }
 }
 
+/// 后端帧通道（一次性取出交给泵任务消费）。
+type WsBackendRx = mpsc::Receiver<Result<Frame, WsError<()>>>;
+
 /// 前端↔后端 ws 帧级双泵服务（`ws::start_with` 接管前端后驱动）。
 /// 前端→后端在 `call()` 内直发后端 sink；后端→前端由首次就绪时 spawn 的
 /// [`backend_pump`] 任务推送；同首次就绪还 spawn [`ws_keepalive`] 保活前端 leg。
@@ -488,7 +489,7 @@ struct WsPump {
     /// 后端连接发送句柄（前端帧的去向）。
     backend_sink: WsSink,
     /// 后端帧通道（一次性取出交给泵任务）。
-    backend_rx: Cell<Option<mpsc::Receiver<Result<Frame, WsError<()>>>>>,
+    backend_rx: Cell<Option<WsBackendRx>>,
     /// 前端 leg 保活策略 + 活性（读空闲判读，保活任务共享）。
     keepalive: Rc<Keepalive>,
 }

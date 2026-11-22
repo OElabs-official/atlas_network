@@ -691,6 +691,98 @@ mod tests {
         harness::cleanup(&path);
     }
 
+    /// IS-4 编辑语义收口（反代 remove+add 往返无损，登记面）：portal+note 规则
+    /// `apply_remove` → 同 kind 重 `apply_add`（spec 后端/外口、note、auth 全改）钉死：
+    /// ① id 轮转（新 id、落盘水位推进、本会话内被移除旧 id 永不复签发——含末条再
+    /// remove+add 探针后仍不复用）；② 视图回显新 auth/note/enabled；③ recorder 的
+    /// 重挂 Start 携带**新** Auth 枚举（旧 Start=Portal、新 Start=None 差分实证）；
+    /// ④ records 集只剩新记录一条（单一真相源，旧记录零残留）；⑤ net.json pretty
+    /// 落盘字节含新治理值（冒号后空格形）且旧值零残留。
+    #[tokio::test]
+    async fn 编辑_remove_add往返无损() {
+        let path = harness::net_path("px_edit");
+        harness::cleanup(&path);
+        let (sink, spawner) = harness::recorder();
+        let mut net = harness::net_with_px(&path, Proxies::with_spawner(spawner));
+        // 初始态：portal 门 + note，后端 1.2.3.4:80、外口 8443。
+        let old = net
+            .apply_add(Kind::Proxy, "1.2.3.4:80:8443".to_string(), "首轮门开".to_string(), Auth::Portal)
+            .await
+            .expect("首次 add");
+        assert_eq!(old, 1);
+        assert_eq!(
+            *sink.lock().expect("事件锁"),
+            vec![ProxyEvent::Start {
+                outer: 8443,
+                backend: "1.2.3.4:80".to_string(),
+                auth: Auth::Portal,
+            }],
+            "初始 Start 携带 Portal（编辑前基线）"
+        );
+        // 编辑前半：remove → Stop、记录集摘除、水位只升不回退。
+        net.apply_remove(Kind::Proxy, old).expect("remove ok");
+        let mid = Store::load(&path);
+        assert!(mid.records().is_empty(), "末条移除记录集即摘除");
+        assert_eq!(mid.next_id(), 2, "remove 不回退水位");
+        // 编辑后半：同 kind 重加，spec 后端/外口、note、auth 全变。
+        let nu = net
+            .apply_add(Kind::Proxy, "192.168.9.9:9000:9443".to_string(), "改后无门".to_string(), Auth::None)
+            .await
+            .expect("编辑重加");
+        assert_eq!(nu, 2, "id 轮转：签发新 id 而非复用被移除的 1");
+        // ② 视图回显新治理值（enabled 默认 true）。
+        let v = net.px.view();
+        assert_eq!(v.len(), 1, "视图单条");
+        assert_eq!(
+            v[0],
+            rule(2, "192.168.9.9:9000:9443", true, "改后无门"),
+            "视图逐字段还原新 spec/note"
+        );
+        assert_eq!(v[0].auth, Auth::None, "视图回显新 auth");
+        let j = serde_json::to_value(&v[0]).expect("视图序列化");
+        assert_eq!(j["auth"], "none");
+        assert_eq!(j["note"], "改后无门");
+        assert_eq!(j["enabled"], true, "编辑重加默认启用");
+        // ③ 事件序列：旧 Start(Portal) → Stop → 新 Start(None)，重挂携带新 Auth。
+        assert_eq!(
+            *sink.lock().expect("事件锁"),
+            vec![
+                ProxyEvent::Start {
+                    outer: 8443,
+                    backend: "1.2.3.4:80".to_string(),
+                    auth: Auth::Portal,
+                },
+                ProxyEvent::Stop { outer: 8443 },
+                ProxyEvent::Start {
+                    outer: 9443,
+                    backend: "192.168.9.9:9000".to_string(),
+                    auth: Auth::None,
+                },
+            ],
+            "重挂 Start 须携带新 auth（与旧事件差分）"
+        );
+        // ④ records 集单一真相：恰一条新记录、逐字段等值。
+        let after = Store::load(&path);
+        assert_eq!(
+            after.records(),
+            &[px_record(2, "192.168.9.9:9000:9443", true, "改后无门", Auth::None)],
+            "records 集只剩新记录（旧记录零残留）"
+        );
+        assert_eq!(after.next_id(), 3, "水位随轮转推进");
+        // ⑤ pretty 落盘字节含新治理值、旧值零残留。
+        let saved = std::fs::read_to_string(&path).expect("apply_* 已落盘");
+        assert!(saved.contains(r#""auth": "none""#), "新 auth 入档（pretty 空格形）: {saved}");
+        assert!(saved.contains(r#""note": "改后无门""#), "新 note 入档: {saved}");
+        assert!(saved.contains(r#""id": 2"#), "新 id 入档: {saved}");
+        assert!(!saved.contains("首轮门开"), "旧 note 零残留");
+        assert!(!saved.contains("8443"), "旧外口零残留");
+        // ① 追加探针：末条再 remove+add 仍不复签发 1/2（本会话内永不复用）。
+        net.apply_remove(Kind::Proxy, nu).expect("二次 remove");
+        let probe = add_proxy(&mut net, "1.2.3.4:80:8443").await.expect("探针重加");
+        assert_eq!(probe, 3, "被移除的 1/2 均不复签发，水位继续单调");
+        harness::cleanup(&path);
+    }
+
     #[tokio::test]
     async fn 恢复_保号坏条目与保留口不回写() {
         let path = harness::net_path("px_restore");
