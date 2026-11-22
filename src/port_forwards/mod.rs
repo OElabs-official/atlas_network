@@ -249,10 +249,12 @@ impl Forwards {
     /// 新增规则（仅经 `Net::apply_add`；id 由 Store 签发）：expand → 跨表占用
     /// （`px_taken` = 反代端口投影，同锁直读）→ 基础口保留 → 自表占用 → bind。
     /// 逐条中文拒绝；绑定全失败不登记；≥1 成功登记（落盘由 Net 编排）。
+    /// `note` 入登记投影（add 期视图回显与重开保留的载体；真相源仍是 store 记录）。
     pub(crate) async fn add_gated(
         &mut self,
         id: u32,
         spec: &str,
+        note: &str,
         px_taken: &[u16],
     ) -> Result<RuleState, String> {
         let mappings = spec::expand(spec)?;
@@ -269,7 +271,7 @@ impl Forwards {
         {
             return Err(format!("监听地址 {}:{} 已被占用", m.bind.label(), m.listen));
         }
-        let rule = self.spawn_rule(id, spec, "", mappings).await;
+        let rule = self.spawn_rule(id, spec, note, mappings).await;
         if rule.ports.iter().all(|p| !p.ok) {
             let detail = rule
                 .ports
@@ -305,7 +307,7 @@ impl Forwards {
         Ok(rule)
     }
 
-    /// 运行时启停（注册表侧；store 记录变更与 persist 归 `Net::apply_toggle`，Todo 6）：
+    /// 运行时启停（注册表侧；store 记录变更与 persist 归 `Net::apply_toggle`）：
     /// - `false`：Term 拆除（形状同 [`Forwards::remove`]），**RuleState 与端口 ok 标志
     ///   原样保留**（停用继续占口，D10）；返回前对每个已绑口 await 让位确认
     ///   （listen-refused 轮询、共享预算 ≤1s）——快速 off→on 不得对自家垂死监听重绑出假失败（F-6）。
@@ -315,10 +317,6 @@ impl Forwards {
     ///   部分失败仅 warn、规则整体仍 enabled=true（视图 ok:false 如实回显）。
     ///
     /// 未知 id → `规则不存在`。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "接线缝：生产调用方为 Todo 6 的 Net::apply_toggle；当前由本模块测试消费")
-    )]
     pub(crate) async fn set_enabled(
         &mut self,
         id: u32,

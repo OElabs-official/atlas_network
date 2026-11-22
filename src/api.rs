@@ -11,12 +11,15 @@
 //! | `/logout`                 | POST   | 无 body 要求 → 204 + 过期式 Set-Cookie 清会话（幂等；`auth::logout`） |
 //! | `/`                       | GET    | 无请求体 → 200 `{"program","version","identity"}` 名片 |
 //! | `/devices`                | GET    | 无请求体 → 200 PeerView 数组（对端身份列表） |
-//! | `/forward`                | GET    | 无请求体 → 200 RuleState 数组（逐端口 ok/error） |
-//! | `/forward/add`            | POST   | `{"spec":str}` → 200 RuleState（部分成功含 ports[].error）/ 400 `{"error"}` |
+//! | `/forward`                | GET    | 无请求体 → 200 RuleState 数组（逐端口 ok/error；含 enabled/note 治理回显） |
+//! | `/forward/add`            | POST   | `{"spec":str,"auth"?:str,"note"?:str}`（auth 出现且 ≠"none" → 400 防静默吞；note 入库回显）→ 200 RuleState（部分成功含 ports[].error）/ 400 `{"error"}` |
 //! | `/forward/remove`         | POST   | `{"id":u32}` → 200 被删 RuleState / 404 `{"error"}` |
-//! | `/proxy`                  | GET    | 无请求体 → 200 ProxyView 数组（降级态 `[]`） |
-//! | `/proxy/add`              | POST   | `{"spec":str}` → 200 ProxyView / 400 `{"error"}` |
+//! | `/forward/toggle`         | POST   | `{"id":u32,"enabled":bool}` → 204（Term 拆除保占口 / 重展开重挂，锁内完成）/ 404 `{"error"}`（id 不存在）/ 400（缺字段、非 bool） |
+//! | `/proxy`                  | GET    | 无请求体 → 200 ProxyView 数组（含 enabled/auth/note 治理回显；降级态 `[]`） |
+//! | `/proxy/add`              | POST   | `{"spec":str,"auth"?:str,"note"?:str}`（auth 缺省 **"portal"**=行为变更钉死；非法值 400）→ 200 ProxyView / 400 `{"error"}` |
 //! | `/proxy/remove`           | POST   | `{"id":u32}` → 200 被删 ProxyView / 404 `{"error"}` |
+//! | `/proxy/toggle`           | POST   | `{"id":u32,"enabled":bool}` → 204（优雅停→让位确认≤250ms→重挂，重挂失败单次退避后 500，enabled 不回滚）/ 404 `{"error"}` / 400 |
+//! | `/proxy/set_auth`         | POST   | `{"id":u32,"auth":"none"\|"portal"}` → 204（同款优雅停编排；冷规则 NoChange 纯落库）/ 404（id 不存在）/ 400（auth 非法值、id 为转发规则「不适用」） |
 //! | `/proxy/domains`          | GET    | 无请求体 → 200 字符串数组（去重/小写/排序） |
 //! | `/proxy/domain/add`       | POST   | `{"domain":str}` → 200 入库域名 / 400 `{"error"}` |
 //! | `/proxy/domain/remove`    | POST   | `{"domain":str}` → 200 被删域名 / 404 `{"error"}` |
@@ -48,6 +51,7 @@ use ntex::web;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::http_proxy::GovChange;
 use crate::net_store::{Auth, Kind};
 use crate::operator::discovery;
 use crate::openai_proxy::RouteTarget;
@@ -66,16 +70,62 @@ struct Welcome<'a> {
     identity: &'a str,
 }
 
-/// POST /forward/add 请求体
+/// POST /forward/add 请求体：auth 显式承载（任何非 "none" 值 → 400，防 serde 静默
+/// 吞掉误传的 portal 期望）；note 可选入库（note/spec 编辑 = remove+add，IS-4）。
 #[derive(Deserialize)]
 struct SpecReq {
     spec: String,
+    auth: Option<String>,
+    note: Option<String>,
 }
 
-/// POST /forward/remove 请求体
+/// POST /proxy/add 请求体：auth 可选字符串（缺省 **portal**，行为变更钉死测试；
+/// "none"|"portal" 之外 → 400）；note 可选入库并随视图回显。
+#[derive(Deserialize)]
+struct ProxyAddReq {
+    spec: String,
+    auth: Option<String>,
+    note: Option<String>,
+}
+
+/// POST /forward/toggle、/proxy/toggle 请求体（enabled 非 bool / 缺字段 → 提取器 400）。
+#[derive(Deserialize)]
+struct ToggleReq {
+    id: u32,
+    enabled: bool,
+}
+
+/// POST /proxy/set_auth 请求体（auth 手解 [`parse_auth`]，非法值 400 中文壳）。
+#[derive(Deserialize)]
+struct SetAuthReq {
+    id: u32,
+    auth: String,
+}
+
+/// POST /forward/remove 等请求体
 #[derive(Deserialize)]
 struct IdReq {
     id: u32,
+}
+
+/// 线上 auth 文案 → 枚举（与 `Auth::as_str`/serde 线上名同字的显式手解缝；
+/// 未知值回 None 由调用方出 400 中文壳）。
+fn parse_auth(s: &str) -> Option<Auth> {
+    match s {
+        "none" => Some(Auth::None),
+        "portal" => Some(Auth::Portal),
+        _ => None,
+    }
+}
+
+/// net 写面错误 → 响应：中文文案含「不存在」→ 404，其余（不适用/校验类）→ 400。
+fn net_err(msg: String) -> web::HttpResponse {
+    let mut builder = if msg.contains("不存在") {
+        web::HttpResponse::NotFound()
+    } else {
+        web::HttpResponse::BadRequest()
+    };
+    builder.json(&ErrorBody { error: msg })
 }
 
 /// 错误响应体：`{"error":"..."}`
@@ -118,22 +168,50 @@ async fn forward_list(state: &AppState, _request_state: ()) -> web::HttpResponse
 /// POST `/forward/add` — 功能：按 DSL 登记转发规则（`Net::apply_add`：id 由 Store
 /// 签发、跨表占用互查在同锁内直读反代投影、组合落盘一次完成）；成功/部分成功同走
 /// 200（失败端口在 ports[].error 内携带）。
-/// 请求：`{"spec":str}`（转发 DSL）。
+/// 请求：`{"spec":str,"auth"?:str,"note"?:str}`（转发 DSL；auth 出现且 ≠"none" →
+/// 400——auth 是反代专有字段，显式拒绝防 serde 静默吞；note 入库随视图回显，
+/// note/spec 编辑 = remove+add（id 轮转，IS-4））。
 /// 响应：200 RuleState（形同 GET /forward 元素，部分成功含 ports[].error）；
-/// 400 `{"error":str}`（spec 非法 / 监听端口已被反向代理占用）。
+/// 400 `{"error":str}`（spec 非法 / auth 非 none / 监听端口已被反向代理占用）。
 async fn forward_add(
     state: &AppState,
     _request_state: (),
     body: web::types::Json<SpecReq>,
 ) -> web::HttpResponse {
+    if body.auth.as_deref().is_some_and(|a| a != "none") {
+        return web::HttpResponse::BadRequest().json(&ErrorBody {
+            error: "auth 字段仅反代适用，转发仅接受 \"none\" 或省略".to_string(),
+        });
+    }
     let mut net = state.net.lock().await;
-    match net.apply_add(Kind::Forward, body.spec.clone(), String::new(), Auth::None).await {
+    let note = body.note.clone().unwrap_or_default();
+    match net.apply_add(Kind::Forward, body.spec.clone(), note, Auth::None).await {
         Ok(id) => {
             #[expect(clippy::expect_used, reason = "apply_add Ok ⇒ 注册表已登记该 id，同锁视图必然可见")]
             let rule = net.fw.view().into_iter().find(|r| r.id == id).expect("登记回读");
             web::HttpResponse::Ok().json(&rule)
         }
         Err(msg) => web::HttpResponse::BadRequest().json(&ErrorBody { error: msg }),
+    }
+}
+
+/// POST `/forward/toggle` — 功能：转发规则运行时启停（`Net::apply_toggle`：锁内
+/// 「注册表动作→记录写回→落盘」；停用 = Term 拆除 + 让位确认（≤1s）且
+/// RuleState 保留继续占口（D10），重开 = spec 重展开逐映射重绑（部分失败
+/// ports[].ok=false 如实回显、规则整体仍 enabled））。
+/// 请求：`{"id":u32,"enabled":bool}`。
+/// 响应：204（重启保持：enabled 已入 net.json）；404 `{"error":str}`（id 不存在）；
+/// 400（缺字段 / enabled 非 bool）。
+async fn forward_toggle(
+    state: &AppState,
+    _request_state: (),
+    body: web::types::Json<ToggleReq>,
+) -> web::HttpResponse {
+    let mut net = state.net.lock().await;
+    match net.apply_toggle(Kind::Forward, body.id, body.enabled).await {
+        // 转发侧运行期动作已在锁内完成；GovChange 仅反代侧产出。
+        Ok(_) => web::HttpResponse::NoContent().build(),
+        Err(msg) => net_err(msg),
     }
 }
 
@@ -171,9 +249,12 @@ pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
     cfg.route("/forward", web::get().to_with_state(forward_list));
     cfg.route("/forward/add", web::post().to_with_state(forward_add));
     cfg.route("/forward/remove", web::post().to_with_state(forward_remove));
+    cfg.route("/forward/toggle", web::post().to_with_state(forward_toggle));
     cfg.route("/proxy", web::get().to_with_state(proxy_list));
     cfg.route("/proxy/add", web::post().to_with_state(proxy_add));
     cfg.route("/proxy/remove", web::post().to_with_state(proxy_remove));
+    cfg.route("/proxy/toggle", web::post().to_with_state(proxy_toggle));
+    cfg.route("/proxy/set_auth", web::post().to_with_state(proxy_set_auth));
     cfg.route("/proxy/domains", web::get().to_with_state(domain_list));
     cfg.route("/proxy/domain/add", web::post().to_with_state(domain_add));
     cfg.route("/proxy/domain/remove", web::post().to_with_state(domain_remove));
@@ -796,20 +877,33 @@ async fn proxy_list(state: &AppState, _request_state: ()) -> web::HttpResponse {
 }
 
 /// POST `/proxy/add` — 功能：登记反代规则（`Net::apply_add`：id 由 Store 签发、
-/// 跨表占用互查在同锁内直读转发投影、组合落盘一次完成；auth/note 已按枚举/字符串
-/// 贯通 `px.add_gated`，本波请求体未扩展、恒传 `Auth::None`+空 note——缺省 portal
-/// 与 `ProxyAddReq` 属 Todo 6，行为逐字节不变）。
-/// 请求：`{"spec":str}`（三段 DSL `地址:内网口:外听口`）。
+/// 跨表占用互查在同锁内直读转发投影、组合落盘一次完成；auth/note 按枚举/字符串
+/// 贯通 `px.add_gated`）。
+/// 请求：`{"spec":str,"auth"?:str,"note"?:str}`（三段 DSL `地址:内网口:外听口`；
+/// **auth 缺省 = "portal"**——运行期新增默认过登录门，相对旧「缺省不门控」为
+/// 钉死测试的行为变更；"none"|"portal" 之外 400；note 原样入库随视图回显）。
 /// 响应：200 单条 ProxyView（形同 GET /proxy 元素）；
-/// 400 `{"error":str}` 中文（spec 解析失败，低端口文案含「推荐8443」/
+/// 400 `{"error":str}` 中文（spec 解析失败，低端口文案含「推荐8443」/ auth 非法 /
 /// 监听端口已被端口转发占用）。
 async fn proxy_add(
     state: &AppState,
     _request_state: (),
-    body: web::types::Json<SpecReq>,
+    body: web::types::Json<ProxyAddReq>,
 ) -> web::HttpResponse {
+    let auth = match body.auth.as_deref() {
+        None => Auth::Portal,
+        Some(s) => {
+            let Some(a) = parse_auth(s) else {
+                return web::HttpResponse::BadRequest().json(&ErrorBody {
+                    error: format!("auth 须为 \"none\" 或 \"portal\"，收到 {s:?}"),
+                });
+            };
+            a
+        }
+    };
     let mut net = state.net.lock().await;
-    match net.apply_add(Kind::Proxy, body.spec.clone(), String::new(), Auth::None).await {
+    let note = body.note.clone().unwrap_or_default();
+    match net.apply_add(Kind::Proxy, body.spec.clone(), note, auth).await {
         Ok(id) => {
             #[expect(clippy::expect_used, reason = "apply_add Ok ⇒ 注册表已登记该 id，同锁视图必然可见")]
             let rule = net.px.view().into_iter().find(|r| r.id == id).expect("登记回读");
@@ -820,6 +914,136 @@ async fn proxy_add(
             web::HttpResponse::Ok().json(&proxy_views(vec![rule], &serving).remove(0))
         }
         Err(msg) => web::HttpResponse::BadRequest().json(&ErrorBody { error: msg }),
+    }
+}
+
+/// POST `/proxy/toggle` — 功能：反代规则运行时启停（`Net::apply_toggle` 锁内改
+/// 记录+落库；spawner 属主的优雅停在**锁外**编排，TlsSpawner ⟂ Net 锁正交）：
+/// 停用 = `stop(outer).await` + 让位确认（connect-refused ≤250ms），记录留表
+/// 继续占口（D10）；重开 = `px.reattach` 直挂（Start 携带记录现值 auth）。
+/// 请求：`{"id":u32,"enabled":bool}`。
+/// 响应：204；404 `{"error":str}`（id 不存在）；400（缺字段 / enabled 非 bool）；
+/// 500（重挂失败经单次 ~50ms 退避重试仍失败——enabled 已持久化**不回滚**，
+/// 视图如实回显「监听未启动」，下次挂接机会自然恢复）。
+async fn proxy_toggle(
+    state: &AppState,
+    _request_state: (),
+    body: web::types::Json<ToggleReq>,
+) -> web::HttpResponse {
+    let change = {
+        let mut net = state.net.lock().await;
+        match net.apply_toggle(Kind::Proxy, body.id, body.enabled).await {
+            Ok(change) => change,
+            Err(msg) => return net_err(msg),
+        }
+    };
+    gov_orchestrate(state, body.id, change).await
+}
+
+/// POST `/proxy/set_auth` — 功能：反代规则改认证方式（`Net::apply_set_auth`：
+/// 锁内改记录+落库，热规则经同款「优雅停→让位确认→重挂」编排即时生效；
+/// 冷规则（已停用）只落库，NoChange，下次挂接自然携带新值）。
+/// 请求：`{"id":u32,"auth":"none"|"portal"}`。
+/// 响应：204；404 `{"error":str}`（id 不存在）；400（auth 非法值 / id 为转发规则
+/// 「不适用」）；500（重挂失败，语义同 /proxy/toggle）。
+async fn proxy_set_auth(
+    state: &AppState,
+    _request_state: (),
+    body: web::types::Json<SetAuthReq>,
+) -> web::HttpResponse {
+    let Some(auth) = parse_auth(&body.auth) else {
+        return web::HttpResponse::BadRequest().json(&ErrorBody {
+            error: format!("auth 须为 \"none\" 或 \"portal\"，收到 {:?})", body.auth),
+        });
+    };
+    let change = {
+        let mut net = state.net.lock().await;
+        match net.apply_set_auth(body.id, auth) {
+            Ok(change) => change,
+            Err(msg) => return net_err(msg),
+        }
+    };
+    gov_orchestrate(state, body.id, change).await
+}
+
+/// [`GovChange`] → 锁外编排执行（计划 D11/task-5 §8 契约）：
+/// Reattach = 优雅停+让位确认 → 重挂；Detach = 仅优雅停（记录占口保留）；
+/// Attach = 直接重挂（此前无监听可停）；`None`（含 NoChange）= 无挂接面动作。
+async fn gov_orchestrate(
+    state: &AppState,
+    id: u32,
+    change: Option<GovChange>,
+) -> web::HttpResponse {
+    let Some(change) = change else {
+        return web::HttpResponse::NoContent().build();
+    };
+    match change {
+        GovChange::NoChange => web::HttpResponse::NoContent().build(),
+        GovChange::Detach { outer } => {
+            stop_and_confirm(state, outer).await;
+            web::HttpResponse::NoContent().build()
+        }
+        GovChange::Attach { outer } => reattach_or_bad(state, id, outer).await,
+        GovChange::Reattach { outer } => {
+            stop_and_confirm(state, outer).await;
+            reattach_or_bad(state, id, outer).await
+        }
+    }
+}
+
+/// 优雅停 + 让位确认（proxy.rs「stop后拒连且可再start」先例形）：spawner 缺席
+/// （证书面降级）时无监听可停，直接成功；stop 本身对「未注册」回 Err（注册表
+/// 判定与 spawner 现实分歧，如挂接期缝失败）——目标态「不在听」由让位确认兜底。
+async fn stop_and_confirm(state: &AppState, outer: u16) {
+    if let Some(sp) = &state.proxy_spawner
+        && let Err(e) = sp.stop(outer).await
+    {
+        log::debug!("反代监听 {outer} 优雅停跳过: {e}");
+    }
+    wait_refused(outer).await;
+}
+
+/// 重挂（reattach）+ 单次 ~50ms 退避重试；仍失败时若端口实际在服务
+/// （spawner 重复 Err 吸收，start_rule 幂等拒绝形）按达成回 204，否则 500 +
+/// error 日志（enabled/auth 持久化不回滚，视图如实回显）。
+async fn reattach_or_bad(state: &AppState, id: u32, outer: u16) -> web::HttpResponse {
+    {
+        let mut net = state.net.lock().await;
+        if net.px.reattach(id).is_ok() {
+            return web::HttpResponse::NoContent().build();
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let retry = {
+        let mut net = state.net.lock().await;
+        net.px.reattach(id)
+    };
+    match retry {
+        Ok(()) => web::HttpResponse::NoContent().build(),
+        Err(msg) => {
+            if state
+                .proxy_spawner
+                .as_ref()
+                .is_some_and(|sp| sp.serving().contains(&outer))
+            {
+                // spawner 重复 Err 吸收（start_rule 幂等拒绝）：目标态「端口在服务」已达成。
+                log::warn!("反代规则 {id} 重挂报重复但监听 {outer} 已在服务，按达成吸收: {msg}");
+                return web::HttpResponse::NoContent().build();
+            }
+            log::error!("反代规则 {id} 重挂监听 {outer} 失败（重试一次后）: {msg}");
+            web::HttpResponse::InternalServerError().json(&ErrorBody { error: msg })
+        }
+    }
+}
+
+/// 让位确认：轮询 connect 至拒绝，预算 ≤250ms（超时放弃照常继续——重挂的真实
+/// bind 结果兜底回显）。
+async fn wait_refused(outer: u16) {
+    for _ in 0..25 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", outer)).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -1154,8 +1378,9 @@ mod tests {
         assert_eq!(code, 200, "{body}");
         assert!(body.contains("\"listen\":18721") && body.contains("\"ok\":true"), "{body}");
         assert!(body.contains("\"target\":\"1.2.3.4:80\""), "{body}");
-        // 治理字段 additive 回显（本波 add 恒 none/空 note；缺省 portal 属 Todo 6）。
-        assert!(body.contains("\"auth\":\"none\"") && body.contains("\"note\":\"\""), "{body}");
+        // 治理字段 additive 回显；/proxy/add 缺省 auth=portal（Todo 6 行为变更，
+        // 本行即钉死点之一；显式 none 的对照见 路由_proxy_add_auth缺省portal与非法400）。
+        assert!(body.contains("\"auth\":\"portal\"") && body.contains("\"note\":\"\""), "{body}");
         assert!(body.contains("\"enabled\":true"), "{body}");
         let (code, body) = http(P, "GET", "/proxy", None);
         assert_eq!(code, 200, "{body}");
@@ -1822,5 +2047,326 @@ mod tests {
         assert!(raw.contains("unauthorized"), "{raw}");
         handle2.stop(true).await;
         std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    // ─────────────────────── Todo 6：toggle / set_auth / add 治理字段 ───────────────────────
+
+    /// 定标应答器：accept 循环逐连接写 tag（3s 无新连接收口；转发目标侧证据源，
+    /// 探针连接与真读连接各自独立应答）。
+    fn tag_responder(port: u16, tag: &'static [u8]) {
+        std::thread::spawn(move || {
+            let l = std::net::TcpListener::bind(("127.0.0.1", port)).expect("应答器绑定");
+            l.set_nonblocking(true).expect("非阻塞");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                match l.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.write_all(tag);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    /// 裸 TCP connect 探针（TLS/转发监听在 TCP 层可达即真）。
+    fn tcp_open(port: u16) -> bool {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }
+
+    #[ntex::test]
+    async fn 路由_反代toggle双向与停用占口双向互斥() {
+        // 验收①（反代侧）+⑤（停用口互斥·反代方向）+ 优雅停/重挂端到端。
+        let (_st, dir, handle) = serve("t6_pxtoggle", 18950).await;
+        const P: u16 = 18950;
+        let (code, body) = http(P, "POST", "/proxy/add", Some(r#"{"spec":"1.2.3.4:80:18951"}"#));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("\"ok\":true") && tcp_open(18951), "add 后即听: {body}");
+        // 停用 → 204、监听离场、视图回显禁用且 ok 保留（占口未听，D10）。
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":false}"#));
+        assert_eq!(code, 204, "toggle off: {code}");
+        assert!(!tcp_open(18951), "优雅停+让位确认后必须拒连");
+        let (code, body) = http(P, "GET", "/proxy", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"enabled\":false") && body.contains("已禁用"),
+            "停用回显: {body}"
+        );
+        // 停用规则继续占口：本表同口 add 拒 + 对侧转发 add 拒（双向互斥之一）。
+        let (code, body) = http(P, "POST", "/proxy/add", Some(r#"{"spec":"1.2.3.4:80:18951"}"#));
+        assert_eq!(code, 400, "停用仍占口: {body}");
+        assert!(body.contains("已被占用"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/forward/add",
+            Some(r#"{"spec":"127.0.0.1,[18951] => localhost,[18999]"}"#),
+        );
+        assert_eq!(code, 400, "停用反代口对侧拒占: {body}");
+        assert!(body.contains("已被反向代理占用"), "{body}");
+        // 重开 → 直挂恢复监听。
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":true}"#));
+        assert_eq!(code, 204, "toggle on: {code}");
+        assert!(tcp_open(18951), "重开恢复监听");
+        let (code, body) = http(P, "GET", "/proxy", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("\"ok\":true"), "重开回显在听: {body}");
+        // 同值 toggle = NoChange 幂等 204。
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":true}"#));
+        assert_eq!(code, 204, "同值幂等: {code}");
+        // 错误面：未知 id 404 / enabled 非 bool 400 / 缺字段 400。
+        let (code, body) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":99,"enabled":false}"#));
+        assert_eq!(code, 404, "{body}");
+        assert!(body.contains("不存在"), "{body}");
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":"yes"}"#));
+        assert_eq!(code, 400, "非 bool 须 400");
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some("{}"));
+        assert_eq!(code, 400, "缺字段须 400");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_转发toggle双向与note回显与停用占口() {
+        // 验收①（转发侧）+④（RuleState 新旧字段形状）+⑤（停用口互斥·转发方向）。
+        let (_st, dir, handle) = serve("t6_fwdtoggle", 18953).await;
+        const P: u16 = 18953;
+        tag_responder(18955, b"FWD-TAG\n");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/forward/add",
+            Some(r#"{"spec":"127.0.0.1,[18954] => localhost,[18955]","note":"维护停用窗"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        // 验收④：RuleState additive 字段（enabled/note）线上形状。
+        assert!(
+            body.contains("\"enabled\":true") && body.contains("\"note\":\"维护停用窗\""),
+            "add 回显治理字段: {body}"
+        );
+        let (code, body) = http(P, "GET", "/forward", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("\"note\":\"维护停用窗\""), "list 回显 note: {body}");
+        // 停用 → 让位（set_enabled 锁内 ≤1s 确认已过）+ ok 保留占口。
+        let (code, _) = http(P, "POST", "/forward/toggle", Some(r#"{"id":1,"enabled":false}"#));
+        assert_eq!(code, 204, "toggle off: {code}");
+        assert!(!tcp_open(18954), "停用后必须拒连");
+        let (code, body) = http(P, "GET", "/forward", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"enabled\":false") && body.contains("\"ok\":true"),
+            "停用形 = enabled:false 且 ok 保留（占口未听）: {body}"
+        );
+        // 停用转发口：反代侧同口 add 拒（双向互斥之二）。
+        let (code, body) = http(P, "POST", "/proxy/add", Some(r#"{"spec":"1.2.3.4:80:18954"}"#));
+        assert_eq!(code, 400, "停用转发口对侧拒占: {body}");
+        assert!(body.contains("已被端口转发占用"), "{body}");
+        // 重开 → spec 重展开重挂，转发面真实恢复（应答器证据）。
+        let (code, _) = http(P, "POST", "/forward/toggle", Some(r#"{"id":1,"enabled":true}"#));
+        assert_eq!(code, 204, "toggle on: {code}");
+        assert!(tcp_open(18954), "重开恢复监听");
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", 18954)).expect("连转发口");
+        s.set_read_timeout(Some(std::time::Duration::from_millis(1500)))
+            .expect("超时");
+        let mut buf = [0u8; 8];
+        let n = s.read(&mut buf).expect("读应答");
+        assert_eq!(&buf[..n], b"FWD-TAG\n", "重展开必须把流量导回原目标");
+        // 错误面。
+        let (code, body) = http(P, "POST", "/forward/toggle", Some(r#"{"id":99,"enabled":true}"#));
+        assert_eq!(code, 404, "{body}");
+        assert!(body.contains("不存在"), "{body}");
+        let (code, _) = http(P, "POST", "/forward/toggle", Some(r#"{"id":1}"#));
+        assert_eq!(code, 400, "缺 enabled 须 400");
+        // 落盘（重启保持的真相源侧）：net.json 携 enabled 与 note。
+        let raw = std::fs::read_to_string(dir.join("net.json")).expect("toggle 即落盘");
+        assert!(raw.contains("\"enabled\": true") && raw.contains("维护停用窗"), "{raw}");
+        assert!(raw.contains("\"kind\": \"forward\""), "{raw}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_proxy_add_auth缺省portal与非法400与note回显() {
+        // 验收②：auth 缺省 → portal（行为变更钉死）；显式 none 回显 none；非法值 400；
+        // note 贯通入库（Todo4 偏差修复：add 期回显+列表回显）。
+        let (_st, dir, handle) = serve("t6_addauth", 18957).await;
+        const P: u16 = 18957;
+        // 缺省 auth → portal（钉死）。
+        let (code, body) = http(P, "POST", "/proxy/add", Some(r#"{"spec":"1.2.3.4:80:18958"}"#));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("\"auth\":\"portal\""), "缺省必须 portal: {body}");
+        // 显式 none + note。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/proxy/add",
+            Some(r#"{"spec":"1.2.3.4:80:18959","auth":"none","note":"直透口"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"auth\":\"none\"") && body.contains("\"note\":\"直透口\""),
+            "显式 none/note 回显: {body}"
+        );
+        // 非法 auth 值（含大小写敏感）→ 400 点名 auth；auth:null 视同缺省。
+        let (code, body) = http(
+            P,
+            "POST",
+            "/proxy/add",
+            Some(r#"{"spec":"1.2.3.4:80:18960","auth":"Portal"}"#),
+        );
+        assert_eq!(code, 400, "非法 auth: {body}");
+        assert!(body.contains("auth"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/proxy/add",
+            Some(r#"{"spec":"1.2.3.4:80:18960","auth":null}"#),
+        );
+        assert_eq!(code, 200, "auth:null 视同缺省: {body}");
+        assert!(body.contains("\"auth\":\"portal\""), "{body}");
+        // 列表回显两形态 + note 端到端。
+        let (code, body) = http(P, "GET", "/proxy", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"auth\":\"portal\"")
+                && body.contains("\"auth\":\"none\"")
+                && body.contains("直透口"),
+            "list 全量治理回显: {body}"
+        );
+        // net.json pretty 字节钉（冒号后空格）。
+        let raw = std::fs::read_to_string(dir.join("net.json")).expect("add 即落盘");
+        assert!(raw.contains("\"auth\": \"portal\"") && raw.contains("\"auth\": \"none\""), "{raw}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_forward_add_auth非none拒400与set_auth不适用() {
+        // 验收③：/forward/add 携 auth:"portal" → 400（防 serde 静默吞）；"none" 照收；
+        // /proxy/set_auth 打转发 id → 400「不适用」（选定形；未知 id 仍 404）。
+        let (_st, dir, handle) = serve("t6_fwdauth", 18962).await;
+        const P: u16 = 18962;
+        let (code, body) = http(
+            P,
+            "POST",
+            "/forward/add",
+            Some(r#"{"spec":"127.0.0.1,[18963] => localhost,[18999]","auth":"portal","note":"x"}"#),
+        );
+        assert_eq!(code, 400, "转发 add auth=portal 须 400: {body}");
+        assert!(body.contains("auth") && body.contains("转发"), "{body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/forward/add",
+            Some(r#"{"spec":"127.0.0.1,[18963] => localhost,[18999]","note":"转发备注"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("\"note\":\"转发备注\""), "note 入库回显: {body}");
+        let (code, body) = http(
+            P,
+            "POST",
+            "/forward/add",
+            Some(r#"{"spec":"127.0.0.1,[18964] => localhost,[18999]","auth":"none"}"#),
+        );
+        assert_eq!(code, 200, "显式 none 须照收: {body}");
+        // set_auth 面：转发 id → 400 不适用；未知 id → 404；非法 auth → 400。
+        let (code, body) = http(P, "POST", "/proxy/set_auth", Some(r#"{"id":1,"auth":"none"}"#));
+        assert_eq!(code, 400, "set_auth 打转发 id 须 400: {body}");
+        assert!(body.contains("不适用"), "{body}");
+        let (code, body) = http(P, "POST", "/proxy/set_auth", Some(r#"{"id":99,"auth":"none"}"#));
+        assert_eq!(code, 404, "set_auth 未知 id 须 404: {body}");
+        assert!(body.contains("不存在"), "{body}");
+        let (code, body) = http(P, "POST", "/proxy/set_auth", Some(r#"{"id":1,"auth":"bogus"}"#));
+        assert_eq!(code, 400, "非法 auth 须 400: {body}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_set_auth热改重挂即时生效冷改nochange() {
+        // 验收②延伸：热规则 none→portal 经「优雅停→让位确认→重挂」即时生效且
+        // 仍在服务；冷规则改 auth 只落库（NoChange），重开时自然携带新值。
+        let (_st, dir, handle) = serve("t6_setauth", 18966).await;
+        const P: u16 = 18966;
+        let (code, body) = http(
+            P,
+            "POST",
+            "/proxy/add",
+            Some(r#"{"spec":"1.2.3.4:80:18967","auth":"none"}"#),
+        );
+        assert_eq!(code, 200, "{body}");
+        assert!(tcp_open(18967), "add 后即听");
+        let (code, _) = http(P, "POST", "/proxy/set_auth", Some(r#"{"id":1,"auth":"portal"}"#));
+        assert_eq!(code, 204, "热改 auth: {code}");
+        let (code, body) = http(P, "GET", "/proxy", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"auth\":\"portal\"") && body.contains("\"ok\":true"),
+            "热改后视图=portal 且重挂仍在服务: {body}"
+        );
+        assert!(tcp_open(18967), "重挂后监听必须可达");
+        // 同值重设 = NoChange 幂等。
+        let (code, _) = http(P, "POST", "/proxy/set_auth", Some(r#"{"id":1,"auth":"portal"}"#));
+        assert_eq!(code, 204, "同值幂等: {code}");
+        // 冷改：停用后改 none → 204、监听离场、值已落库；重开携带新值。
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":false}"#));
+        assert_eq!(code, 204);
+        let (code, _) = http(P, "POST", "/proxy/set_auth", Some(r#"{"id":1,"auth":"none"}"#));
+        assert_eq!(code, 204, "冷改 NoChange 纯落库: {code}");
+        assert!(!tcp_open(18967));
+        let (code, body) = http(P, "GET", "/proxy", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"auth\":\"none\"") && body.contains("\"enabled\":false"),
+            "冷改落库回显: {body}"
+        );
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":true}"#));
+        assert_eq!(code, 204);
+        let (code, body) = http(P, "GET", "/proxy", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"auth\":\"none\"") && body.contains("\"ok\":true"),
+            "重开携带冷改新值: {body}"
+        );
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_重挂失败500_enabled不回滚自然恢复() {
+        // 编排失败面：Attach 撞外部占口 → 单次退避重试仍败 → 500；enabled 持久化
+        // 不回滚（视图「启用但未听」）；障碍撤除后 toggle 循环自然恢复。
+        let (_st, dir, handle) = serve("t6_r500", 18970).await;
+        const P: u16 = 18970;
+        let (code, body) = http(P, "POST", "/proxy/add", Some(r#"{"spec":"1.2.3.4:80:18971"}"#));
+        assert_eq!(code, 200, "{body}");
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":false}"#));
+        assert_eq!(code, 204);
+        // 外部占口（spawner 表外），重开必撞 bind。
+        let blocker = std::net::TcpListener::bind(("127.0.0.1", 18971)).expect("占口");
+        let (code, body) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":true}"#));
+        assert_eq!(code, 500, "重挂失败须 500: {body}");
+        assert!(body.contains("error"), "{body}");
+        let (code, body) = http(P, "GET", "/proxy", None);
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("\"enabled\":true") && body.contains("监听未启动"),
+            "enabled 不回滚、视图如实: {body}"
+        );
+        let raw = std::fs::read_to_string(dir.join("net.json")).expect("落库");
+        assert!(raw.contains("\"enabled\": true"), "磁盘不回滚: {raw}");
+        // 撤障 → 停用（Stop 对未注册缝跳过）→ 重开 → 恢复服务。
+        drop(blocker);
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":false}"#));
+        assert_eq!(code, 204, "停用于未注册口也 204: {code}");
+        let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":true}"#));
+        assert_eq!(code, 204, "撤障后重开: {code}");
+        assert!(tcp_open(18971), "自然恢复服务");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -172,6 +172,24 @@ impl Store {
         Some(self.records.remove(idx))
     }
 
+    /// 单条记录只读（`Net::apply_set_auth` 的 kind 判定缝：转发记录改 auth → 400 域）。
+    pub(crate) fn record(&self, id: u32) -> Option<&NetRecord> {
+        self.records.iter().find(|r| r.id == id)
+    }
+
+    /// 治理字段写回（enabled/auth 任选；仅由 `Net::apply_toggle`/`apply_set_auth`
+    /// 在注册表投影变更成功后调用）。注册表先行 ⇒ id 必在记录集，缺条静默无操作。
+    pub(crate) fn set_governance(&mut self, id: u32, enabled: Option<bool>, auth: Option<Auth>) {
+        if let Some(r) = self.records.iter_mut().find(|r| r.id == id) {
+            if let Some(e) = enabled {
+                r.enabled = e;
+            }
+            if let Some(a) = auth {
+                r.auth = a;
+            }
+        }
+    }
+
     /// 按 kind 取切片（克隆、保序）：注册表 restore 重放切片（D9）。
     pub fn split(&self, kind: Kind) -> Vec<NetRecord> {
         self.records.iter().filter(|r| r.kind == kind).cloned().collect()
