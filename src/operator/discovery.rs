@@ -10,7 +10,8 @@
 //! （[`Announce::address`]），接收方与观测源地址交叉校验：不相等即路由器代理副本，确定性丢弃。
 //!
 //! 机制（roadmap §局域网探测）：
-//! - 每 [`BEACON_INTERVAL_SECS`] 向 `239.255.255.250:1026`（UDP，与 TCP 服务同号）发送 [`Announce`] 组播信标；
+//! - 每 [`BEACON_INTERVAL_SECS`] 向 `239.255.255.250:{http口}`（UDP，与 HTTP 服务同号，
+//!   运行时值随 `--http` 覆盖）发送 [`Announce`] 组播信标；
 //! - 收到 `reply=true` 的信标后立即单播回包（`reply=false`），实现零等待互认且不产生回环风暴；
 //! - 对端以 payload 中的 `identity` 为主键写入 [`PeerTable`]，地址取 UDP 观测源地址；
 //!   自报地址非空时先交叉校验，不一致的代理副本整体忽略（旧版对端字段为空 → 维持观测语义）；
@@ -27,8 +28,11 @@ use tokio::sync::RwLock;
 
 use crate::prelude::{self, AppState};
 
-/// UDP 发现端口（与 HTTP 服务共用端口号，不同协议不冲突）
-pub const DISCOVERY_PORT: u16 = prelude::PORT;
+/// UDP 发现端口（与 HTTP 服务共用端口号，不同协议不冲突）；运行时值随
+/// `--http` 覆盖走 [`prelude::base_ports`]，声明期常量已不足以钉真。
+fn discovery_port() -> u16 {
+    prelude::base_ports().http
+}
 /// 组播组地址：替代受限广播，规避路由器广播代理改写源地址
 pub const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 /// 信标周期（秒）
@@ -44,6 +48,10 @@ pub struct Announce {
     pub identity: String,
     /// 对方 HTTP 服务端口
     pub port: u16,
+    /// 对方 HTTPS 控制面端口（双监听装配引入）。旧版发送方省略此字段 →
+    /// 反序列化为 0（0 = 对端未上报），与 `address` 的旧版兼容先例同法。
+    #[serde(default)]
+    pub https_port: u16,
     /// true = 广播信标（收方可单播应答）；false = 应答包（不得再应答，防风暴）
     pub reply: bool,
     /// 自报发送源地址，接收方用于甄别路由器代理副本。
@@ -60,6 +68,8 @@ pub struct Peer {
     pub identity: String,
     pub address: String,
     pub port: u16,
+    /// 对端 HTTPS 控制面端口（0 = 旧版对端未上报）
+    pub https_port: u16,
     pub last_seen: Instant,
 }
 
@@ -71,6 +81,8 @@ pub struct PeerView {
     pub version: String,
     pub address: String,
     pub port: u16,
+    /// 对端 HTTPS 控制面端口（0 = 对端未上报）
+    pub https_port: u16,
     pub seen_seconds_ago: u64,
 }
 
@@ -80,11 +92,13 @@ pub type PeerTable = Arc<RwLock<HashMap<String, Peer>>>;
 /// 本机的自报载荷。自报地址留空：出口 IP 随接口/DHCP 变动，
 /// 组播信标由发送方按当期发送套接字的实际源地址回填（见 [`spawn_discovery`] 信标循环）。
 pub fn my_announce(state: &AppState, reply: bool) -> Announce {
+    let base = prelude::base_ports();
     Announce {
         program: prelude::PROGRAM.to_string(),
         version: prelude::VERSION.to_string(),
         identity: state.identity.identity.clone(),
-        port: prelude::PORT,
+        port: base.http,
+        https_port: base.https,
         reply,
         address: String::new(),
     }
@@ -123,6 +137,7 @@ pub async fn handle_announce(
             identity: announce.identity.clone(),
             address: from.ip().to_string(),
             port: announce.port,
+            https_port: announce.https_port,
             last_seen: Instant::now(),
         },
     );
@@ -143,6 +158,7 @@ pub async fn list_live_peers(table: &PeerTable) -> Vec<PeerView> {
             version: p.version.clone(),
             address: p.address.clone(),
             port: p.port,
+            https_port: p.https_port,
             seen_seconds_ago: now.duration_since(p.last_seen).as_secs(),
         })
         .collect();
@@ -157,10 +173,10 @@ pub async fn list_live_peers(table: &PeerTable) -> Vec<PeerView> {
 /// 导致邻居表地址错误且无法自愈，故走组播，加入失败时已知对端单播续约兜底。
 /// 组播存在双路径：AP 桥接直通副本源地址保真；路由器 L3 代理副本源地址被改写为路由器自身。
 /// 信标每周期用独立连通发送套接字自报出口地址，接收方交叉校验后确定性丢弃代理副本，
-/// 消除双副本并存的 last-writer-wins 抖动。:1026 套接字仅承担收包与单播续约。
+/// 消除双副本并存的 last-writer-wins 抖动。发现口（= http 基础口）套接字仅承担收包与单播续约。
 /// 实测 2026-11-05：s25u(.123)↔xperia(.202) 双向组播源地址保真。
 pub async fn spawn_discovery(state: Arc<AppState>) -> std::io::Result<()> {
-    let sock = Arc::new(UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await?);
+    let sock = Arc::new(UdpSocket::bind(("0.0.0.0", discovery_port())).await?);
     // 加入组播组失败不致命：降级为仅已知对端单播续约
     if let Err(e) = sock.join_multicast_v4(MULTICAST_GROUP, Ipv4Addr::UNSPECIFIED) {
         log::warn!("组播组加入失败：{e}（降级：仅单播续约可用）");
@@ -179,7 +195,7 @@ pub async fn spawn_discovery(state: Arc<AppState>) -> std::io::Result<()> {
                 // 源地址（多网卡 + DHCP 漂移自动跟随），作为信标的自报地址。
                 let sender: std::io::Result<UdpSocket> = async {
                     let s = UdpSocket::bind(("0.0.0.0", 0)).await?;
-                    s.connect((MULTICAST_GROUP, DISCOVERY_PORT)).await?;
+                    s.connect((MULTICAST_GROUP, discovery_port())).await?;
                     Ok(s)
                 }
                 .await;
@@ -265,6 +281,7 @@ mod tests {
             version: "0.1.0".to_string(),
             identity: identity.to_string(),
             port: 1026,
+            https_port: 0,
             reply,
             address: address.to_string(),
         }

@@ -1,0 +1,399 @@
+<!doctype html>
+<!-- Atlas NetWork 登录页（认证门户，随二进制 include_str! 内嵌；契约：
+     fetch POST /login JSON {user,pass}：200/302 → location.assign(next||'/')；
+     401 → 错误槽；503 → 设置口令引导；?expired → 会话过期提示（error-container
+     横幅，不抖动）。自包含单文件：无外部资源（无 CDN / 无 webfont）。
+     设计血统：APG 成员族 M3 令牌契约（atlas_prime dashboard.html 数值契约逐字
+     沿用；login 卡片家族同 agentflow login.html）——暗色为基准表、亮色经
+     prefers-color-scheme:light 覆盖，令牌名两主题整表不变。 -->
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Atlas NetWork 认证页面</title>
+<link rel="icon" href="data:,">
+<style>
+/* ============================================================
+   ① M3 TOKEN 层 —— 与 prime dashboard.html 同一数值契约；两主题整表定义
+   ============================================================ */
+:root{
+  /* 字体：系统栈（本页零 webfont；家族序参照 prime --d4-font / agentflow --e-font） */
+  --an-font:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;
+
+  --md-sys-shape-corner-none:0px;            --md-sys-shape-corner-extra-small:4px;
+  --md-sys-shape-corner-small:8px;           --md-sys-shape-corner-medium:12px;
+  --md-sys-shape-corner-large:16px;          --md-sys-shape-corner-large-increased:20px;
+  --md-sys-shape-corner-extra-large:28px;    --md-sys-shape-corner-full:9999px;
+
+  --md-sys-elevation-level0:0px; --md-sys-elevation-level1:1px; --md-sys-elevation-level2:3px;
+  --md-sys-elevation-level3:6px; --md-sys-elevation-level4:8px;
+
+  --md-sys-space0:0px;   --md-sys-space25:2px;  --md-sys-space50:4px;   --md-sys-space75:6px;
+  --md-sys-space100:8px; --md-sys-space125:10px;--md-sys-space150:12px; --md-sys-space175:14px;
+  --md-sys-space200:16px;--md-sys-space250:20px;--md-sys-space300:24px; --md-sys-space400:32px;
+  --md-sys-space500:40px;--md-sys-space600:48px;
+
+  --md-sys-state-hover-opacity:.08;   --md-sys-state-focus-opacity:.10;
+  --md-sys-state-pressed-opacity:.10; --md-sys-state-dragged-opacity:.16;
+  --md-sys-state-disabled-opacity:.38;
+  --md-sys-state-disabled-layer-opacity:.12; /* 禁用态状态层（on-surface 12%） */
+  --md-sys-state-focus-thickness:3px; --md-sys-state-focus-outer-offset:2px;
+
+  --md-sys-motion-duration-short1:50ms;   --md-sys-motion-duration-short2:100ms;
+  --md-sys-motion-duration-short3:150ms;  --md-sys-motion-duration-short4:200ms;
+  --md-sys-motion-duration-medium1:250ms; --md-sys-motion-duration-medium2:300ms;
+  --md-sys-motion-duration-medium4:400ms;
+  --md-sys-motion-duration-long1:450ms;   --md-sys-motion-duration-long2:500ms;
+  --md-sys-motion-easing-standard:cubic-bezier(0.2,0,0,1);
+  --md-sys-motion-easing-standard-decelerate:cubic-bezier(0,0,0,1);
+  --md-sys-motion-easing-emphasized-decelerate:cubic-bezier(0.05,0.7,0.1,1);
+  --md-sys-motion-easing-linear:cubic-bezier(0,0,1,1);
+
+  --md-sys-typescale-headline-small-size:26px; --md-sys-typescale-headline-small-line-height:34px;
+  --md-sys-typescale-title-large-size:24px;    --md-sys-typescale-title-large-line-height:30px;
+  --md-sys-typescale-title-large-weight:400;
+  --md-sys-typescale-body-large-size:18px;     --md-sys-typescale-body-large-line-height:26px;
+  --md-sys-typescale-body-medium-size:16px;    --md-sys-typescale-body-medium-line-height:22px;
+  --md-sys-typescale-body-small-size:14px;     --md-sys-typescale-body-small-line-height:18px;
+  --md-sys-typescale-label-large-size:16px;    --md-sys-typescale-label-large-line-height:22px;
+  --md-sys-typescale-label-large-weight:500;
+  --md-sys-typescale-label-medium-size:14px;   --md-sys-typescale-label-medium-line-height:18px;
+  --md-sys-typescale-label-small-size:13px;    --md-sys-typescale-label-small-line-height:18px;
+  --md-sys-typescale-label-small-weight:500;   --md-sys-typescale-label-small-tracking:.1px;
+}
+
+/* ===== 主题 A：暗色 —— 基准表（OS 未偏好亮色时生效；prime dark 同表） ===== */
+:root{
+  --md-sys-color-primary:#D0BCFF;            --md-sys-color-on-primary:#381E72;
+  --md-sys-color-primary-container:#4F378B;  --md-sys-color-on-primary-container:#EADDFF;
+  --md-sys-color-secondary:#CCC2DC;          --md-sys-color-on-secondary:#332D41;
+  --md-sys-color-secondary-container:#4A4458;--md-sys-color-on-secondary-container:#E8DEF8;
+  --md-sys-color-error:#F2B8B5;              --md-sys-color-on-error:#601410;
+  --md-sys-color-error-container:#8C1D18;    --md-sys-color-on-error-container:#F9DEDC;
+  --md-sys-color-background:#141218;         --md-sys-color-on-background:#E6E0E9;
+  --md-sys-color-surface:#141218;            --md-sys-color-on-surface:#E6E0E9;
+  --md-sys-color-surface-variant:#49454F;    --md-sys-color-on-surface-variant:#CAC4D0;
+  --md-sys-color-outline:#938F99;            --md-sys-color-outline-variant:#49454F;
+  --md-sys-color-scrim:#000000;              --md-sys-color-shadow:#000000;
+  --md-sys-color-surface-container-lowest:#0F0D13; --md-sys-color-surface-container-low:#141218;
+  --md-sys-color-surface-container:#211F26;  --md-sys-color-surface-container-high:#2B2930;
+  --md-sys-color-surface-container-highest:#36343B;
+  --md-sys-color-surface-dim:#141218;        --md-sys-color-surface-bright:#3B383E;
+  color-scheme:dark;
+}
+
+/* ===== 主题 B：亮色 —— 跟随 OS 覆盖基准暗色表（令牌名逐字不变；prime light 同表） ===== */
+@media(prefers-color-scheme:light){
+:root{
+  --md-sys-color-primary:#6750A4;            --md-sys-color-on-primary:#FFFFFF;
+  --md-sys-color-primary-container:#EADDFF;  --md-sys-color-on-primary-container:#4F378B;
+  --md-sys-color-secondary:#625B71;          --md-sys-color-on-secondary:#FFFFFF;
+  --md-sys-color-secondary-container:#E8DEF8;--md-sys-color-on-secondary-container:#4A4458;
+  --md-sys-color-error:#B3261E;              --md-sys-color-on-error:#FFFFFF;
+  --md-sys-color-error-container:#F9DEDC;    --md-sys-color-on-error-container:#8C1D18;
+  --md-sys-color-background:#FFFBFE;         --md-sys-color-on-background:#1D1B20;
+  --md-sys-color-surface:#FEF7FF;            --md-sys-color-on-surface:#1D1B20;
+  --md-sys-color-surface-variant:#E7E0EC;    --md-sys-color-on-surface-variant:#49454F;
+  --md-sys-color-outline:#79747E;            --md-sys-color-outline-variant:#CAC4D0;
+  --md-sys-color-scrim:#000000;              --md-sys-color-shadow:#000000;
+  --md-sys-color-surface-container-lowest:#FFFFFF; --md-sys-color-surface-container-low:#F7F2FA;
+  --md-sys-color-surface-container:#F3EDF7;  --md-sys-color-surface-container-high:#ECE6F0;
+  --md-sys-color-surface-container-highest:#E6E0E9;
+  --md-sys-color-surface-dim:#DED8E1;        --md-sys-color-surface-bright:#FEF7FF;
+  color-scheme:light;
+}
+}
+
+/* ============================================================
+   ② 基础与氛围层（tonal 光斑，prime 氛围配方降档到登录密度）
+   ============================================================ */
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{min-height:100%}
+body{
+  min-height:100dvh;display:grid;place-items:center;
+  padding:var(--md-sys-space400) var(--md-sys-space200)
+           calc(var(--md-sys-space400) + env(safe-area-inset-bottom));
+  background:var(--md-sys-color-background);color:var(--md-sys-color-on-background);
+  font-family:var(--an-font);
+  font-size:var(--md-sys-typescale-body-medium-size);
+  line-height:var(--md-sys-typescale-body-medium-line-height);
+  -webkit-font-smoothing:antialiased;
+}
+body::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:
+    radial-gradient(52% 38% at 50% -6%,color-mix(in srgb,var(--md-sys-color-primary) 10%,transparent),transparent 62%),
+    radial-gradient(46% 34% at 92% 104%,color-mix(in srgb,var(--md-sys-color-primary-container) 16%,transparent),transparent 60%);}
+::selection{background:var(--md-sys-color-primary-container);color:var(--md-sys-color-on-primary-container)}
+[hidden]{display:none !important}
+svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+
+/* ============================================================
+   ③ M3 卡片（surface-container + elevation-1 + corner-large；
+      入场 = prime .card 同款 emphasized-decelerate 浮现）
+   ============================================================ */
+.card{
+  position:relative;z-index:1;width:100%;max-width:420px;
+  display:flex;flex-direction:column;gap:var(--md-sys-space200);
+  padding:var(--md-sys-space400) var(--md-sys-space300) var(--md-sys-space300);
+  background:var(--md-sys-color-surface-container);
+  border-radius:var(--md-sys-shape-corner-large);
+  box-shadow:
+    0 var(--md-sys-elevation-level1) 2px color-mix(in srgb,var(--md-sys-color-shadow) 30%,transparent),
+    0 1px 3px 1px color-mix(in srgb,var(--md-sys-color-shadow) 15%,transparent);
+  animation:card-in var(--md-sys-motion-duration-long1) var(--md-sys-motion-easing-emphasized-decelerate) both;
+}
+@keyframes card-in{from{opacity:0;transform:translateY(22px) scale(.97)}to{opacity:1;transform:none}}
+
+/* 卡头：程序徽标（primary-container tonal 方块 + 内联 SVG，无图标字体） */
+.mark{
+  width:56px;height:56px;align-self:center;display:grid;place-items:center;
+  background:var(--md-sys-color-primary-container);color:var(--md-sys-color-on-primary-container);
+  border-radius:var(--md-sys-shape-corner-large);
+}
+.title{
+  text-align:center;font-weight:400;
+  font-size:var(--md-sys-typescale-headline-small-size);
+  line-height:var(--md-sys-typescale-headline-small-line-height);
+}
+.sub{
+  margin-top:calc(-1 * var(--md-sys-space100));text-align:center;
+  color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-body-medium-size);
+  line-height:var(--md-sys-typescale-body-medium-line-height);
+}
+
+form{display:flex;flex-direction:column;gap:var(--md-sys-space150)}
+
+/* ============================================================
+   ④ M3 filled 文本框（surface-container-highest 顶圆角字段 +
+      浮动标签 :placeholder-shown 技术 + primary 活动指示条）
+   ============================================================ */
+.fld{position:relative}
+.fld input{
+  width:100%;height:56px;padding:23px var(--md-sys-space200) 9px;
+  font-family:inherit;
+  font-size:var(--md-sys-typescale-body-large-size);
+  line-height:var(--md-sys-typescale-body-large-line-height);
+  color:var(--md-sys-color-on-surface);
+  background:var(--md-sys-color-surface-container-highest);
+  border:none;border-bottom:1px solid var(--md-sys-color-outline);
+  border-radius:var(--md-sys-shape-corner-extra-small) var(--md-sys-shape-corner-extra-small) 0 0;
+  outline:none;caret-color:var(--md-sys-color-primary);
+}
+.fld input::placeholder{color:transparent}
+.fld input:hover{border-bottom-color:var(--md-sys-color-on-surface)}
+.fld label{
+  position:absolute;left:var(--md-sys-space200);top:50%;transform:translateY(-50%);
+  transform-origin:left center;pointer-events:none;color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-body-large-size);
+  line-height:var(--md-sys-typescale-body-large-line-height);
+  transition:transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+             color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.fld input:focus+label,
+.fld input:not(:placeholder-shown)+label{
+  transform:translateY(-14px) scale(.75);
+  font-weight:var(--md-sys-typescale-label-small-weight);
+  letter-spacing:var(--md-sys-typescale-label-small-tracking);
+}
+.fld input:focus+label{color:var(--md-sys-color-primary)}
+.fld::after{ /* 活动指示条：focus 时 primary 展开（motion 令牌驱动） */
+  content:"";position:absolute;left:0;right:0;bottom:0;height:2px;
+  background:var(--md-sys-color-primary);border-radius:2px 2px 0 0;
+  transform:scaleX(0);transition:transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.fld:focus-within::after{transform:scaleX(1)}
+.fld.bad::after{background:var(--md-sys-color-error);transform:scaleX(1)}
+.fld.bad label{color:var(--md-sys-color-error)}
+
+/* ============================================================
+   ⑤ 反馈槽：错误槽（error 前景 + shake，agentflow 时序）/
+      过期横幅（error-container tonal，不抖）/ 503 引导卡（secondary-container）
+   ============================================================ */
+.err{
+  display:flex;align-items:center;gap:var(--md-sys-space75);min-height:20px;
+  color:var(--md-sys-color-error);
+  font-size:var(--md-sys-typescale-body-small-size);
+  line-height:var(--md-sys-typescale-body-small-line-height);
+  opacity:0;transition:opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.err.on{opacity:1}
+.err.shake{animation:shake var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-standard)}
+@keyframes shake{
+  0%,100%{transform:translateX(0)}
+  20%{transform:translateX(-8px)}
+  40%{transform:translateX(8px)}
+  60%{transform:translateX(-5px)}
+  80%{transform:translateX(3px)}
+}
+.banner{
+  display:flex;align-items:center;gap:var(--md-sys-space100);
+  padding:var(--md-sys-space100) var(--md-sys-space150);
+  background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container);
+  border-radius:var(--md-sys-shape-corner-small);
+  font-size:var(--md-sys-typescale-body-small-size);
+  line-height:var(--md-sys-typescale-body-small-line-height);
+}
+.guide{
+  padding:var(--md-sys-space200);
+  background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container);
+  border-radius:var(--md-sys-shape-corner-large);
+}
+.guide h2{
+  display:flex;align-items:center;gap:var(--md-sys-space100);
+  font-size:var(--md-sys-typescale-title-large-size);line-height:var(--md-sys-typescale-title-large-line-height);
+  font-weight:var(--md-sys-typescale-title-large-weight);
+}
+.guide p{
+  margin-top:var(--md-sys-space100);
+  font-size:var(--md-sys-typescale-body-medium-size);line-height:var(--md-sys-typescale-body-medium-line-height);
+}
+.guide code{
+  font-family:ui-monospace,"Roboto Mono",monospace;font-size:var(--md-sys-typescale-body-small-size);
+  background:var(--md-sys-color-surface-container-lowest);color:var(--md-sys-color-on-surface);
+  border-radius:var(--md-sys-shape-corner-extra-small);
+  padding:var(--md-sys-space25) var(--md-sys-space75);user-select:all;
+}
+
+/* ============================================================
+   ⑥ M3 filled 按钮（pill；::after 状态层 = on-primary 透明度阶梯；
+      禁用 = on-surface 12% 状态层 + disabled-opacity）
+   ============================================================ */
+.btn{
+  position:relative;display:inline-flex;align-items:center;justify-content:center;gap:var(--md-sys-space100);
+  height:40px;padding:0 var(--md-sys-space300);border:none;cursor:pointer;isolation:isolate;
+  border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);
+  font-family:inherit;
+  font-size:var(--md-sys-typescale-label-large-size);
+  line-height:var(--md-sys-typescale-label-large-line-height);
+  font-weight:var(--md-sys-typescale-label-large-weight);
+  touch-action:manipulation;
+  box-shadow:0 var(--md-sys-elevation-level1) 2px color-mix(in srgb,var(--md-sys-color-shadow) 30%,transparent);
+  transition:box-shadow var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.btn::after{ /* 状态层（ripple 的静息替代） */
+  content:"";position:absolute;inset:0;border-radius:inherit;background:transparent;pointer-events:none;
+  transition:background-color var(--md-sys-motion-duration-short2) var(--md-sys-motion-easing-standard);
+}
+.btn:hover:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-primary) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+.btn:active:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-primary) calc(var(--md-sys-state-pressed-opacity) * 100%),transparent)}
+.btn:focus-visible{outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);outline-offset:var(--md-sys-state-focus-outer-offset)}
+.btn:disabled{opacity:var(--md-sys-state-disabled-opacity);cursor:default;box-shadow:none}
+.btn:disabled::after{background:color-mix(in srgb,var(--md-sys-color-on-surface) calc(var(--md-sys-state-disabled-layer-opacity) * 100%),transparent)}
+
+@media (min-width:600px){.card{padding:var(--md-sys-space500) var(--md-sys-space400) var(--md-sys-space400)}}
+@media (prefers-reduced-motion:reduce){
+  .card{animation:none}
+  .err.shake{animation:none}
+  .btn::after,.fld label,.fld::after{transition:none}
+}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="mark" aria-hidden="true">
+    <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor"
+         stroke-width="1.8" stroke-linecap="round">
+      <circle cx="12" cy="5" r="2.1"/><circle cx="4.8" cy="18" r="2.1"/><circle cx="19.2" cy="18" r="2.1"/>
+      <path d="M12 7.1v3.4m0 0L6.3 16.2m5.7-5.7 5.7 5.7"/>
+    </svg>
+  </div>
+  <h1 class="title">Atlas NetWork</h1>
+  <p class="sub">控制面认证 · 登录后回到原页面</p>
+
+  <p class="banner" id="banner" aria-live="polite" hidden>
+    <svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.2"/><path d="M9 5.6v4.6"/><circle cx="9" cy="12.9" r=".4" fill="currentColor"/></svg>
+    <span>会话已过期，请重新登录</span>
+  </p>
+
+  <form id="f" method="post" action="/login" autocomplete="on">
+    <div class="fld" id="fu">
+      <input id="user" name="user" placeholder=" " autocomplete="username"
+             autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="64" required>
+      <label for="user">用户名</label>
+    </div>
+    <div class="fld" id="fp">
+      <input id="pass" name="pass" type="password" placeholder=" "
+             autocomplete="current-password" maxlength="256" required>
+      <label for="pass">口令</label>
+    </div>
+    <p class="err" id="err" aria-live="polite">
+      <svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 1.8 16.8 16H1.2L9 1.8Z"/><path d="M9 6.8v3.8"/><circle cx="9" cy="13.4" r=".5" fill="currentColor"/></svg>
+      <span id="errText"></span>
+    </p>
+    <button class="btn" id="btn" type="submit">登录</button>
+  </form>
+
+  <section class="guide" id="guide" aria-live="polite" hidden>
+    <h2><svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.2"/><path d="M9 5.6v4.6"/><circle cx="9" cy="12.9" r=".4" fill="currentColor"/></svg>服务端未配置口令</h2>
+    <p>尚未设置凭据：服务端执行 <code>atlas_network --auth-init &lt;USER&gt;</code> 后回到本页重试。</p>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+  var q = new URLSearchParams(location.search);
+  var next = q.get("next") || "/";
+  // 白名单口径与服务端一致：单斜杠站内路径，拒绝 // 与反斜杠。
+  if (!(next.charAt(0) === "/" && next.charAt(1) !== "/" && next.indexOf("\\") < 0)) next = "/";
+  var err = document.getElementById("err");
+  var errText = document.getElementById("errText");
+  var banner = document.getElementById("banner");
+  var guide = document.getElementById("guide");
+  var btn = document.getElementById("btn");
+  var form = document.getElementById("f");
+  var fields = [document.getElementById("fu"), document.getElementById("fp")];
+
+  // 服务端重启 = 会话表不落盘必失效；门控面以 ?expired=1 回跳本页，
+  // 落 error-container 横幅（与 401 区分：静置提示，不抖）。
+  if (q.get("expired")) { banner.hidden = false; }
+
+  function showError(msg) {
+    banner.hidden = true; guide.hidden = true;
+    errText.textContent = msg;
+    err.classList.add("on");
+    err.classList.remove("shake");
+    void err.offsetWidth; // 重排以重放 shake（每次错误都抖一次）
+    err.classList.add("shake");
+  }
+  function clearError() {
+    err.classList.remove("on", "shake"); errText.textContent = "";
+    fields.forEach(function (el) { el.classList.remove("bad"); });
+  }
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    clearError();
+    btn.disabled = true; btn.textContent = "登录中…";
+    fetch("/login" + (q.get("next") ? "?next=" + encodeURIComponent(next) : ""), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user: document.getElementById("user").value,
+        pass: document.getElementById("pass").value
+      })
+    }).then(function (r) {
+      if (r.ok || r.status === 302 || r.redirected) { btn.textContent = "登录"; location.assign(next); return; }
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (r.status === 503 || j.error === "no_credential") {
+          guide.hidden = false;
+        } else if (r.status === 401 || j.error === "bad_credentials") {
+          showError("用户名或口令不正确");
+          fields.forEach(function (el) { el.classList.add("bad"); });
+        } else {
+          showError("登录失败（HTTP " + r.status + "）");
+        }
+      });
+    }, function () {
+      showError("网络异常，请重试");
+    }).then(function () {
+      // 无论成功跳转/失败/异常，按钮必复位：错误槽永不卡死表单。
+      btn.disabled = false; btn.textContent = "登录";
+    });
+  });
+})();
+</script>
+</body>
+</html>

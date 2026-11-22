@@ -1,26 +1,33 @@
 [package]
 name = "atlas_network"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 [dependencies]
 ntex = { version = "4.6.0", features = ["tokio", "openssl"] }
 openssl = "0.10.82"
-ntex-files = "4.3.0"
+# 零引用依赖：src/ 内无任何引用，按 standard_dev.md 冻结于此；重新启用时必须换最新版本。
+#ntex-files = "4.3.0"
 #ntex-connect = "1.1.0"
 tokio = { version = "1.54.1", features = ["full"] }
 futures-util = "0.3.34"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-serde_yaml = "0.9.34"
-local-ip-address = "0.6.13"
+#serde_yaml = "0.9.34"
+#local-ip-address = "0.6.13"
 env_logger = "0.11.11"
 log = "0.4.35"
-ntex-cors = "4.2.0"
+#ntex-cors = "4.2.0"
 directories = "6.0.0"
-reqwest = { version = "0.12", features = ["default-tls"] }
-html-to-markdown-rs = "3.19.1"
+#reqwest = { version = "0.12", features = ["default-tls"] }
+#html-to-markdown-rs = "3.19.1"
 uuid = { version = "1.29.0", features = ["v4"] }
 toktok-rs = "=0.3.0"
+# argon2id 口令校验（auth 面，移植自 atlas_agentflow；纯 Rust，NDK 可编）
+argon2 = "0.6"
+# Set-Cookie 构造（读请求 cookie 为手写解析，不开 ntex cookie feature）
+cookie = "0.18"
+# CLI 参数面（--hash-password / --auth-init）
+clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
 tokio-openssl = "0.6.5"
