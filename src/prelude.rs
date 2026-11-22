@@ -6,8 +6,8 @@
 //! - 配置加载统一走 [`identity()`]：std `OnceLock` 缓存，进程内文件 I/O 至多一次。
 //!
 //! 使用方清单（standard_dev.md §Src架构 · mod prelude）：
-//! - [`project_dir`]：`main`（certs/ 引导）、`port_forwards`（port.json）、
-//!   `http_proxy`（proxy.json、域名证书库）、`openai_proxy`（openai.json）、
+//! - [`project_dir`]：`main`（certs/ 引导）、`net_store`（net.json 唯一真相源）、
+//!   `http_proxy`（域名证书库）、`openai_proxy`（openai.json）、
 //!   `api`/各模块测试（临时文件落点）；
 //! - [`identity`]：仅 `main` 启动期装配 [`AppState`] 时调用；
 //! - [`PROGRAM`]：`api` 名片响应、`operator::discovery` 探测包；
@@ -93,9 +93,9 @@ pub struct Identity {
 pub struct AppState {
     pub identity: Identity,
     pub peers: crate::operator::discovery::PeerTable,
-    pub forwards: Arc<tokio::sync::Mutex<crate::port_forwards::Forwards>>,
-    /// 反代注册表（T4 接线）；证书面不可用时为 None（代理面降级，仅登记不监听）。
-    pub proxies: Option<Arc<tokio::sync::Mutex<crate::http_proxy::Proxies>>>,
+    /// 网络面单聚合锁（D8）：net.json Store + 转发/反代两注册表同一把锁；
+    /// 跨表占用互查与组合落盘锁内完成，写路径只经 `Net::apply_*`。
+    pub net: Arc<tokio::sync::Mutex<crate::net_store::Net>>,
     /// 域名证书库（T3/T4）。
     pub domains: Arc<crate::http_proxy::domain::DomainStore>,
     /// 反代监听属主（serving 派生 + remove 的 graceful 停）；证书面不可用时为 None。

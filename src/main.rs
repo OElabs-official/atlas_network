@@ -149,15 +149,38 @@ async fn main() -> std::io::Result<()> {
     // 认证基座：auth.json 一次性装载（fail-soft，误配永不 brick 控制面）
     auth::init();
 
-    // 转发规则：读 port.json 保号重放；恢复错误逐条告警、不致命
-    let mut fw = port_forwards::Forwards::load_default();
-    for e in fw.restore().await {
+    // ── 网络段接线（net.json 单一真相源，计划 net-conf-merge Todo 3）──
+    // 首启迁移在 CLI 动作之后（--hash-password/--install 不触配置）、一切装载之前；
+    // 迁移失败不致命（net.json 缺席 → 下次启动重迁移自愈）。
+    let dir = prelude::project_dir();
+    let net_path = dir.join("net.json");
+    match net_store::migrator::migrate_if_needed(
+        &net_path,
+        &dir.join("port.json"),
+        &dir.join("proxy.json"),
+        &prelude::is_reserved,
+    ) {
+        Ok(net_store::migrator::Outcome::Migrated { reassigned, records }) => {
+            for (old, new) in reassigned {
+                log::warn!("net 迁移：反代规则 id {old} 撞号，转派为 {new}");
+            }
+            log::info!("net 迁移完成：{records} 条规则写入 {}", net_path.display());
+        }
+        Ok(net_store::migrator::Outcome::Skipped(why)) => log::info!("net 迁移跳过：{why}"),
+        Err(e) => log::warn!("net 迁移失败（不影响启动，下次启动自动重试）: {e}"),
+    }
+    let store = net_store::Store::load(&net_path);
+    // 转发：切片冷登记 + 绑定重放（「现场重读」契约下线，D9）；恢复错误逐条告警、不致命
+    let (mut fw, mut fw_errs) =
+        port_forwards::Forwards::load_from_slice(&store.split(net_store::Kind::Forward));
+    fw_errs.extend(fw.replay_binds().await);
+    for e in fw_errs {
         log::warn!("{e}");
     }
     let forwarded = fw.view().len();
 
-    // ── 反代面接线（计划 T4：Forwards restore 之后）──
-    let certs = prelude::project_dir().join("certs");
+    // ── 反代面接线（计划 T4：Forwards 重放之后）──
+    let certs = dir.join("certs");
     fs::create_dir_all(&certs).ok();
     if let Err(e) = run_selfsign(&["ca", &certs.display().to_string()]) {
         log::warn!("根CA引导失败（代理面降级）: {e}");
@@ -206,7 +229,8 @@ async fn main() -> std::io::Result<()> {
         domains.set_reload(reload).await;
     }
 
-    let mut px = http_proxy::Proxies::load_default();
+    let (mut px, px_load) =
+        http_proxy::Proxies::load_from_slice(&store.split(net_store::Kind::Proxy));
     // Arc 克隆一份给 spawner；活表本体留 `table` 供 HTTPS 控制面 acceptor 复用
     let spawner = table
         .as_ref()
@@ -216,13 +240,10 @@ async fn main() -> std::io::Result<()> {
     } else {
         px.set_spawner(Box::new(|_| Err("证书面不可用，反代已降级".to_string())));
     }
-    let fw_ports: Vec<u16> = fw
-        .occupied()
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
-    px.set_peer(Arc::new(RwLock::new(fw_ports)));
-    for e in px.restore().await {
+    // 挂接（原 restore 的 Start 半区；对端占用快照槽废除，跨表互查改同锁直读）
+    let mut px_errs = px_load;
+    px_errs.extend(px.attach());
+    for e in px_errs {
         log::warn!("{e}");
     }
     let listeners = spawner.as_ref().map_or(0, |sp| sp.serving().len());
@@ -243,11 +264,11 @@ async fn main() -> std::io::Result<()> {
     // 在途并发闸 + RR 游标表（升档探测准入 / loads 如实计数，relay 池执行器消费）
     let openai_loads = openai_proxy::pool::LoadGauge::new();
 
+    let net = net_store::Net { store, fw, px, net_path };
     let state = Arc::new(prelude::AppState {
         identity: identity.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
-        forwards: Arc::new(tokio::sync::Mutex::new(fw)),
-        proxies: Some(Arc::new(tokio::sync::Mutex::new(px))),
+        net: Arc::new(tokio::sync::Mutex::new(net)),
         domains,
         proxy_spawner: spawner,
         openai,

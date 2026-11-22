@@ -740,7 +740,6 @@ mod tests {
     use crate::http_proxy::domain::DomainStore;
     use crate::openai_proxy::metrics::Metrics;
     use crate::openai_proxy::{OpenaiStore, RouteTarget};
-    use crate::port_forwards::Forwards;
     use crate::prelude::{self, Identity};
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -915,8 +914,9 @@ mod tests {
         let st = prelude::AppState {
             identity: Identity { identity: "relay-test".to_string() },
             peers: Arc::new(RwLock::new(HashMap::new())),
-            forwards: Arc::new(tokio::sync::Mutex::new(Forwards::new_with_path(dir.join("port.json")))),
-            proxies: None,
+            net: Arc::new(tokio::sync::Mutex::new(crate::net_store::Net::empty_over(
+                dir.join("net.json"),
+            ))),
             domains: Arc::new(DomainStore::new(
                 dir.join("certs"),
                 dir.join("ssldomain.json"),
@@ -1526,8 +1526,9 @@ mod tests {
         let st = prelude::AppState {
             identity: Identity { identity: "relay-gate-test".to_string() },
             peers: Arc::new(RwLock::new(HashMap::new())),
-            forwards: Arc::new(tokio::sync::Mutex::new(Forwards::new_with_path(dir.join("port.json")))),
-            proxies: None,
+            net: Arc::new(tokio::sync::Mutex::new(crate::net_store::Net::empty_over(
+                dir.join("net.json"),
+            ))),
             domains: Arc::new(DomainStore::new(
                 dir.join("certs"),
                 dir.join("ssldomain.json"),

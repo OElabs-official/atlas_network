@@ -1,31 +1,35 @@
-//! 端口转发运行时：规则注册表 + 每映射一个代理任务 + port.json 持久化/restore。
+//! 端口转发运行时：规则注册表 + 每映射一个代理任务（net.json 单锁架构，Wave 3 改锚）。
 //!
-//! 钉死接口与语义见 `.omo/plans/port-forwards.md`（todo 3）。要点（语义即法律）：
-//! - `add`：`spec::expand` 错误原样透传 → 1026 保留守卫 → 占用冲突 → 逐映射 bind；
-//!   全部失败则不登记不落盘返回聚合错误；≥1 成功则登记（失败端口 ok:false+error）并落盘。
+//! 钉死接口与语义见 `.omo/plans/net-conf-merge.md`（Todo 3/4；语义即法律）：
+//! - 规则真相在 net.json 统一记录（net_store::Store 单一写者）；本注册表是运行期
+//!   投影，**不再自行落盘**——增删经 `Net::apply_*` 编排，落盘由 Store 承接。
+//! - 装载面（D9 切片重放，「现场重读」契约下线）：[`Forwards::load_from_slice`]
+//!   吃 net.json 转发切片做冷登记（重复 id 跳后条并 warn、spec 解析失败登记空端口），
+//!   [`Forwards::replay_binds`] 逐条重展开+重绑定，返回逐条 `恢复失败: ...`；
+//!   两者均零写盘、绑定全失败的规则仍登记（全端口 ok:false+error）。
+//! - 新增路径 [`Forwards::add_gated`]（仅经 `Net::apply_add`）：`spec::expand` 错误
+//!   原样透传 → **跨表占用**（反代端口投影入参，同锁直读）→ 基础服务端口保留守卫
+//!   （含 --http/--https 覆盖后，经 `prelude::is_reserved`）→ 自表占用 → 逐映射 bind；
+//!   全部失败则不登记返回聚合错误；≥1 成功则登记（失败端口 ok:false+error）。
+//!   id 唯一来源 = `store.alloc_id()`（本注册表私有计数器已退役，D1）。
 //! - 占用集 [`Forwards::occupied`] 仅从已登记且 `ok == true` 的端口派生。
-//! - `save`：写 `{path}.tmp` 后 `rename`，原子落盘（强制）；
-//!   `load_from`：文件缺失/损坏 → `log::warn!` + 空表，绝不改写或清空原文件。
-//! - `restore`：逐条 `add_with_id` 保号重放、永不回写文件；绑定全失败的规则
-//!   仍登记（全端口 ok:false+error）并以 `恢复失败: ...` 计入返回错误列表。
 //! - accept 分支必须 `match` Result（Err 退避继续，禁止 `Ok(..)=` 模式臂——
 //!   旧实现 `_deprecated_src/port_service.rs` 在 EMFILE 下会 panic）。
 
 pub mod spec;
 
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::net_store::NetRecord;
 use crate::prelude;
 use spec::{BindMode, Mapping};
 
@@ -56,31 +60,13 @@ pub struct RuleState {
     binds: Vec<(BindMode, u16)>,
 }
 
-/// port.json 文件形态：`{"next_id":N,"rules":[{"id":N,"spec":"<raw DSL>"}]}`。
-#[derive(Serialize, Deserialize)]
-struct FileRule {
-    id: u32,
-    spec: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct FileDoc {
-    next_id: u32,
-    rules: Vec<FileRule>,
-}
-
-/// 转发规则注册表：规则状态 + 每规则的代理任务取消句柄 + port.json 持久化。
+/// 转发规则注册表：规则状态 + 每规则的代理任务取消句柄（落盘已归 net_store::Store）。
 pub struct Forwards {
-    path: PathBuf,
-    next_id: u32,
     rules: Vec<RuleState>,
     tasks: HashMap<u32, Vec<oneshot::Sender<()>>>,
 }
 
-/// 1026 保留守卫的统一错误文案。
-fn reserved_msg() -> String {
-    format!("端口 {} 为本服务保留", prelude::PORT)
-}
+/// 基础服务端口保留守卫文案走 [`prelude::reserved_msg`]（含 --http/--https 覆盖后）。
 
 /// 单映射代理任务：bind 结果经 `report` 回传；accept/shutdown 二选一；
 /// 每连接独立 spawn（3s connect 超时 + copy_bidirectional，IO 错误仅 debug 级）。
@@ -136,103 +122,93 @@ async fn proxy_loop(
     }
 }
 
+/// 从 net.json 记录取转发 DSL（spec 身体 `{"spec":"<dsl>"}`，D12 单一真相源）。
+fn dsl_of(rec: &NetRecord) -> Option<&str> {
+    rec.spec.get("spec").and_then(serde_json::Value::as_str)
+}
+
 impl Forwards {
-    /// 空注册表，绑定注入路径（测试/自定义位置用）。
-    pub fn new_with_path(path: PathBuf) -> Self {
+    /// 空注册表（装配/测试用；装载走 [`Forwards::load_from_slice`]）。
+    pub fn new() -> Self {
         Self {
-            path,
-            next_id: 1,
             rules: Vec::new(),
             tasks: HashMap::new(),
         }
     }
 
-    /// 从指定路径读 port.json。缺失/损坏 → warn + 空表，绝不改写原文件；
-    /// `next_id = max(文件 next_id, 最大 id + 1)`；重复 id 保首个并 warn。
-    pub fn load_from(path: PathBuf) -> Self {
-        let mut fw = Self::new_with_path(path.clone());
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                log::warn!("转发配置 {} 不存在，以空表启动", path.display());
-                return fw;
-            }
-            Err(_) => {
-                log::warn!("恢复失败: 配置文件损坏，已保留原文件");
-                return fw;
-            }
-        };
-        let doc: FileDoc = match serde_json::from_str(&text) {
-            Ok(d) => d,
-            Err(_) => {
-                log::warn!("恢复失败: 配置文件损坏，已保留原文件");
-                return fw;
-            }
-        };
-        let mut max_id: u32 = 0;
-        let mut seen: Vec<u32> = Vec::new();
-        for r in &doc.rules {
-            if seen.contains(&r.id) {
-                log::warn!("转发配置重复 id {}，保留首个、跳过后续", r.id);
-                continue;
-            }
-            seen.push(r.id);
-            if r.id > max_id {
-                max_id = r.id;
-            }
-        }
-        fw.next_id = doc.next_id.max(max_id.saturating_add(1)).max(1);
-        fw
-    }
-
-    /// 默认位置加载：`load_from(project_dir()/port.json)`。
-    pub fn load_default() -> Self {
-        Self::load_from(prelude::project_dir().join("port.json"))
-    }
-
-    /// 逐条 `add_with_id` 保号重放文件规则；返回逐条 `恢复失败: ...` 错误；
-    /// 永不回写文件。文件即真相：restore 现场重读，规则解析失败也登记（空端口）。
-    pub async fn restore(&mut self) -> Vec<String> {
+    /// net.json 转发切片冷登记（保文件序、保号、不绑定、零写盘）：
+    /// 重复 id 保留首个并 warn；spec 身体缺失 warn+跳过；DSL 解析失败登记空端口
+    /// 并计入返回错误（`恢复失败: 规则 N（spec）解析: ...`，由装配方逐条告警）。
+    pub fn load_from_slice(records: &[NetRecord]) -> (Self, Vec<String>) {
+        let mut fw = Self::new();
         let mut errors = Vec::new();
-        let doc: FileDoc = match fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-        {
-            Some(d) => d,
-            None => return errors,
-        };
         let mut seen: Vec<u32> = Vec::new();
-        for fr in doc.rules {
-            if seen.contains(&fr.id) {
+        for rec in records {
+            if seen.contains(&rec.id) {
+                log::warn!("转发配置重复 id {}，保留首个、跳过后续", rec.id);
                 continue;
             }
-            seen.push(fr.id);
-            let rule = self.add_with_id(fr.id, &fr.spec).await;
-            if rule.ports.is_empty() {
-                let reason = spec::expand(&fr.spec)
-                    .err()
-                    .unwrap_or_else(|| "无监听端口".to_string());
-                errors.push(format!("恢复失败: 规则 {}（{}）解析: {}", fr.id, fr.spec, reason));
+            seen.push(rec.id);
+            let Some(dsl) = dsl_of(rec) else {
+                log::warn!("转发配置记录 {} 缺 spec 身体，跳过", rec.id);
+                continue;
+            };
+            if let Err(reason) = spec::expand(dsl) {
+                errors.push(format!(
+                    "恢复失败: 规则 {}（{}）解析: {}",
+                    rec.id, dsl, reason
+                ));
             }
+            fw.rules.push(RuleState {
+                id: rec.id,
+                spec: dsl.to_string(),
+                ports: Vec::new(),
+                binds: Vec::new(),
+            });
+        }
+        (fw, errors)
+    }
+
+    /// 冷登记规则的绑定重放（原 restore 本体、去掉文件现场重读）：逐条重展开 +
+    /// spawn（基础口保留闸在 spawn_rule 内生效），绑定失败逐条 `恢复失败: ...`；
+    /// 永不写盘。冷登记阶段解析失败的规则（ports 恒空）此处静默跳过（错误已计）。
+    pub async fn replay_binds(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for idx in 0..self.rules.len() {
+            let (id, spec) = (self.rules[idx].id, self.rules[idx].spec.clone());
+            let Ok(mappings) = spec::expand(&spec) else {
+                continue;
+            };
+            let rule = self.spawn_rule(id, &spec, mappings).await;
             for p in rule.ports.iter().filter(|p| !p.ok) {
                 errors.push(format!(
                     "恢复失败: 规则 {} 监听 {}:{} → {}",
-                    fr.id,
+                    id,
                     p.bind,
                     p.listen,
                     p.error.as_deref().unwrap_or("未知错误")
                 ));
             }
+            self.rules[idx] = rule;
         }
         errors
     }
 
-    /// 新增规则：分配 id 后走 [`Forwards::spawn_rule`]。
-    /// expand/1026/占用冲突逐条拒绝；绑定全失败不登记不落盘；≥1 成功登记并落盘。
-    pub async fn add(&mut self, spec: &str) -> Result<RuleState, String> {
+    /// 新增规则（仅经 `Net::apply_add`；id 由 Store 签发）：expand → 跨表占用
+    /// （`px_taken` = 反代端口投影，同锁直读）→ 基础口保留 → 自表占用 → bind。
+    /// 逐条中文拒绝；绑定全失败不登记；≥1 成功登记（落盘由 Net 编排）。
+    pub(crate) async fn add_gated(
+        &mut self,
+        id: u32,
+        spec: &str,
+        px_taken: &[u16],
+    ) -> Result<RuleState, String> {
         let mappings = spec::expand(spec)?;
-        if mappings.iter().any(|m| m.listen == prelude::PORT) {
-            return Err(reserved_msg());
+        if let Some(m) = mappings.iter().find(|m| px_taken.contains(&m.listen)) {
+            return Err(format!("监听端口 {} 已被反向代理占用", m.listen));
+        }
+        if let Some(m) = mappings.iter().find(|m| prelude::is_reserved(m.listen)) {
+            return Err(prelude::reserved_msg(m.listen));
         }
         let occupied = self.occupied();
         if let Some(m) = mappings
@@ -241,8 +217,6 @@ impl Forwards {
         {
             return Err(format!("监听地址 {}:{} 已被占用", m.bind.label(), m.listen));
         }
-        let id = self.next_id;
-        self.next_id = id + 1;
         let rule = self.spawn_rule(id, spec, mappings).await;
         if rule.ports.iter().all(|p| !p.ok) {
             let detail = rule
@@ -261,13 +235,12 @@ impl Forwards {
             return Err(format!("绑定失败: {detail}"));
         }
         self.rules.push(rule.clone());
-        self.save();
         Ok(rule)
     }
 
-    /// 删除规则：向全部取消句柄发信号、移除、落盘，返回被删快照。
+    /// 删除规则：向全部取消句柄发信号、移除，返回被删快照（落盘归 Net）。
     /// 监听者实际关闭是异步的。
-    pub async fn remove(&mut self, id: u32) -> Result<RuleState, String> {
+    pub(crate) fn remove(&mut self, id: u32) -> Result<RuleState, String> {
         let Some(idx) = self.rules.iter().position(|r| r.id == id) else {
             return Err("规则不存在".to_string());
         };
@@ -277,7 +250,6 @@ impl Forwards {
                 let _ = s.send(());
             }
         }
-        self.save();
         Ok(rule)
     }
 
@@ -301,28 +273,9 @@ impl Forwards {
             .collect()
     }
 
-    /// restore 专用：保号登记。仅跳过占用冲突拒绝（1026 守卫仍生效，
-    /// 防手工改文件让 restore 抢走服务器端口致启动失败）；不落盘。
-    async fn add_with_id(&mut self, id: u32, spec: &str) -> RuleState {
-        if id >= self.next_id {
-            self.next_id = id + 1;
-        }
-        let rule = match spec::expand(spec) {
-            Ok(mappings) => self.spawn_rule(id, spec, mappings).await,
-            Err(_) => RuleState {
-                id,
-                spec: spec.to_string(),
-                ports: Vec::new(),
-                binds: Vec::new(),
-            },
-        };
-        self.rules.push(rule.clone());
-        rule
-    }
-
     /// 逐映射 spawn 代理任务并在临界区内等待全部 bind 结果，返回登记快照。
-    /// 1026 端口不 spawn，直接记 ok:false + 保留错误；取消句柄仅随绑定成功的
-    /// 任务入册（绑定失败的任务已自行退出）。
+    /// 基础服务端口（含 --http/--https 覆盖后）不 spawn，直接记 ok:false + 保留错误；
+    /// 取消句柄仅随绑定成功的任务入册（绑定失败的任务已自行退出）。
     async fn spawn_rule(&mut self, id: u32, spec: &str, mappings: Vec<Mapping>) -> RuleState {
         /// bind 结果回报三元组：（端口下标, 取消句柄, bind 回报接收端）。
         type PendingBind = (usize, oneshot::Sender<()>, oneshot::Receiver<Result<(), io::Error>>);
@@ -331,13 +284,13 @@ impl Forwards {
         let mut pending: Vec<PendingBind> = Vec::new();
         for m in mappings {
             binds.push((m.bind, m.listen));
-            if m.listen == prelude::PORT {
+            if prelude::is_reserved(m.listen) {
                 ports.push(PortStatus {
                     listen: m.listen,
                     bind: m.bind.label(),
                     target: m.target.to_string(),
                     ok: false,
-                    error: Some(reserved_msg()),
+                    error: Some(prelude::reserved_msg(m.listen)),
                 });
                 continue;
             }
@@ -374,55 +327,21 @@ impl Forwards {
             binds,
         }
     }
-
-    /// 原子落盘：serde → `{path}.tmp` → `rename`。失败仅告警（内存登记不回滚）。
-    fn save(&self) {
-        let doc = FileDoc {
-            next_id: self.next_id,
-            rules: self
-                .rules
-                .iter()
-                .map(|r| FileRule {
-                    id: r.id,
-                    spec: r.spec.clone(),
-                })
-                .collect(),
-        };
-        let json = match serde_json::to_string(&doc) {
-            Ok(j) => j,
-            Err(e) => {
-                log::warn!("转发配置序列化失败: {e}");
-                return;
-            }
-        };
-        let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
-        if let Err(e) = fs::write(&tmp, json).and_then(|_| fs::rename(&tmp, &self.path)) {
-            log::warn!("转发配置落盘失败: {e}");
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net_store::harness;
+    use crate::net_store::{Auth, Kind, Net, NetRecord, Store};
     use std::net::Ipv4Addr;
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::sleep;
 
-    /// 注入路径（绝不触碰真实 port.json）。
-    fn selftest_path(tag: &str) -> PathBuf {
-        prelude::project_dir().join(format!("port_forwards_selftest_{tag}.json"))
-    }
-
     /// g) 测试端口一律先 throwaway bind :0 探测空闲（并发测试防互踩）。
     async fn free_port() -> u16 {
-        let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .await
-            .expect("probe bind :0");
-        let p = l.local_addr().expect("probe addr").port();
-        drop(l);
-        p
+        harness::free_port().await
     }
 
     /// 回环 echo 目标；结束 abort（同时释放监听）。
@@ -487,133 +406,183 @@ mod tests {
         false
     }
 
-    fn read_doc(path: &PathBuf) -> serde_json::Value {
-        let text = fs::read_to_string(path).expect("file saved");
-        serde_json::from_str(&text).expect("valid json")
+    /// 转发记录蓝本（治理字段全默认，spec 身体 D12）。
+    fn fwd_record(id: u32, dsl: &str) -> NetRecord {
+        NetRecord {
+            id,
+            kind: Kind::Forward,
+            spec: serde_json::json!({ "spec": dsl }),
+            enabled: true,
+            note: String::new(),
+            auth: Auth::None,
+        }
     }
 
-    /// RuleState 无 Debug（钉死派生仅 Serialize+Clone），失败信息走 JSON。
-    fn ser(r: &RuleState) -> String {
-        serde_json::to_string(r).unwrap_or_default()
+    fn rule_of(net: &Net, id: u32) -> RuleState {
+        net.fw.view().into_iter().find(|r| r.id == id).expect("登记可见")
     }
 
-    // a) echo 目标端到端字节往返 + 钉死文件格式。
+    // a) echo 目标端到端字节往返 + net.json 记录钉死（原 port.json 字节断言改锚到 Store）。
     #[tokio::test]
     async fn selftest_a_端到端回环() {
         let echo = start_echo().await;
         let listen = free_port().await;
-        let path = selftest_path("a");
+        let path = harness::net_path("fw_a");
+        harness::cleanup(&path);
         let spec = loopback_spec(listen, echo.port);
         {
-            let mut fw = Forwards::new_with_path(path.clone());
-            let rule = fw.add(&spec).await.expect("add ok");
-            assert_eq!(rule.id, 1);
+            let mut net = harness::empty_net(&path);
+            let id = net
+                .apply_add(Kind::Forward, spec.clone(), String::new(), Auth::None)
+                .await
+                .expect("add ok");
+            assert_eq!(id, 1);
+            let rule = rule_of(&net, 1);
             assert!(rule.ports[0].ok && rule.ports[0].error.is_none());
             assert_eq!(rule.ports[0].bind, "localhost");
             assert_eq!(roundtrip(listen, b"ping-42").await, b"ping-42");
-            let v = read_doc(&path);
-            assert_eq!(v["next_id"], 2);
-            assert_eq!(v["rules"][0]["id"], 1);
-            assert_eq!(v["rules"][0]["spec"], spec.as_str());
-            assert!(fw.remove(1).await.is_ok());
+            let loaded = Store::load(&path);
+            assert_eq!(loaded.next_id(), 2, "水位随签发推进");
+            assert_eq!(loaded.records(), &[fwd_record(1, &spec)], "net.json 记录钉死");
+            net.apply_remove(Kind::Forward, 1).expect("remove ok");
         }
         echo.task.abort();
-        fs::remove_file(&path).ok();
+        harness::cleanup(&path);
     }
 
-    // b) 重复监听冲突逐字错误 + 1026 保留拒绝 + 不同 bind 形态不算占用。
+    // b) 重复监听冲突逐字错误 + 基础口保留拒绝（http 1026 + https 11026）+ 不同 bind 形态不算占用。
     #[tokio::test]
     async fn selftest_b_冲突与保留端口拒绝() {
         let echo = start_echo().await;
         let listen = free_port().await;
         let other = free_port().await;
-        let path = selftest_path("b");
+        let path = harness::net_path("fw_b");
+        harness::cleanup(&path);
         {
-            let mut fw = Forwards::new_with_path(path.clone());
-            fw.add(&loopback_spec(listen, echo.port))
+            let mut net = harness::empty_net(&path);
+            net.apply_add(
+                Kind::Forward,
+                loopback_spec(listen, echo.port),
+                String::new(),
+                Auth::None,
+            )
+            .await
+            .expect("first add");
+            match net
+                .apply_add(Kind::Forward, loopback_spec(listen, other), String::new(), Auth::None)
                 .await
-                .expect("first add");
-            match fw.add(&loopback_spec(listen, other)).await {
-                Ok(r) => panic!("重复监听被意外接受: {}", ser(&r)),
+            {
+                Ok(id) => panic!("重复监听被意外接受: id {id}"),
                 Err(e) => assert_eq!(e, format!("监听地址 localhost:{listen} 已被占用")),
             }
-            match fw.add(&loopback_spec(1026, echo.port)).await {
-                Ok(r) => panic!("1026 被意外接受: {}", ser(&r)),
+            match net
+                .apply_add(Kind::Forward, loopback_spec(1026, echo.port), String::new(), Auth::None)
+                .await
+            {
+                Ok(id) => panic!("1026 被意外接受: id {id}"),
                 Err(e) => assert_eq!(e, "端口 1026 为本服务保留"),
             }
+            // https 基础口（运行时注册表值，默认 11026）同样拒绝，文案逐字同式。
+            let https = prelude::base_ports().https;
+            match net
+                .apply_add(
+                    Kind::Forward,
+                    loopback_spec(https, echo.port),
+                    String::new(),
+                    Auth::None,
+                )
+                .await
+            {
+                Ok(id) => panic!("https 基础口被意外接受: id {id}"),
+                Err(e) => assert_eq!(e, format!("端口 {https} 为本服务保留")),
+            }
             // 规则不存在逐字错误。
-            match fw.remove(999).await {
-                Ok(r) => panic!("不存在 id 被意外移除: {}", ser(&r)),
+            match net.apply_remove(Kind::Forward, 999) {
+                Ok(()) => panic!("不存在 id 被意外移除"),
                 Err(e) => assert_eq!(e, "规则不存在"),
             }
         }
         echo.task.abort();
-        fs::remove_file(&path).ok();
+        harness::cleanup(&path);
     }
 
-    // c) remove：轮询 ≤1s 关闭 + port.json 更新 + 同 spec 可再次 add。
+    // c) remove：轮询 ≤1s 关闭 + net.json 更新 + 同 spec 可再次 add（id 随水位前进）。
     #[tokio::test]
     async fn selftest_c_移除后关闭与重加() {
         let listen = free_port().await;
         let target = free_port().await; // 从未监听，仅为纯监听生命周期
-        let path = selftest_path("c");
+        let path = harness::net_path("fw_c");
+        harness::cleanup(&path);
         let spec = loopback_spec(listen, target);
         {
-            let mut fw = Forwards::new_with_path(path.clone());
-            let rule = fw.add(&spec).await.expect("add ok");
-            assert_eq!(read_doc(&path)["rules"].as_array().unwrap().len(), 1);
-            let removed = fw.remove(rule.id).await.expect("remove ok");
-            assert_eq!(removed.id, rule.id);
+            let mut net = harness::empty_net(&path);
+            let id = net
+                .apply_add(Kind::Forward, spec.clone(), String::new(), Auth::None)
+                .await
+                .expect("add ok");
+            assert_eq!(Store::load(&path).records().len(), 1, "add 即落盘");
+            net.apply_remove(Kind::Forward, id).expect("remove ok");
             assert!(wait_refused(listen).await, "监听应在 1s 内关闭");
             assert!(
-                read_doc(&path)["rules"].as_array().unwrap().is_empty(),
-                "文件不得再列出该规则"
+                Store::load(&path).records().is_empty(),
+                "net.json 不得再列出该规则"
             );
-            let again = fw.add(&spec).await.expect("close 后同 spec 可重加");
-            assert_eq!(again.id, rule.id + 1);
-            assert!(again.ports[0].ok);
-            fw.remove(again.id).await.ok();
+            let again = net
+                .apply_add(Kind::Forward, spec, String::new(), Auth::None)
+                .await
+                .expect("close 后同 spec 可重加");
+            assert_eq!(again, id + 1);
+            assert!(rule_of(&net, again).ports[0].ok);
+            net.apply_remove(Kind::Forward, again).ok();
         }
-        fs::remove_file(&path).ok();
+        harness::cleanup(&path);
     }
 
-    // d) 重建 load_from + restore：保号、监听复活、绑定失败规则仍登记、
-    //    永不回写文件、next_id = max(文件 next_id, 最大 id + 1)。
+    // d) 装配链重放（migrate 形夹具直接落 net.json）：保号、监听复活、绑定失败规则
+    //    仍登记、load/replay 零写盘、下一条 id = max(文件 next_id, 最大 id + 1)。
     #[tokio::test]
     async fn selftest_d_保号恢复与next_id() {
         let echo = start_echo().await;
         let listen = free_port().await;
         let extra_listen = free_port().await;
-        let path = selftest_path("d");
+        let path = harness::net_path("fw_d");
+        harness::cleanup(&path);
         let good = loopback_spec(listen, echo.port);
         let reserved = loopback_spec(1026, echo.port);
-        let raw = format!(
-            r#"{{"next_id":5,"rules":[{{"id":3,"spec":"{good}"}},{{"id":4,"spec":"{reserved}"}}]}}"#
-        );
-        fs::write(&path, &raw).expect("write handcrafted file");
+        let doc = serde_json::json!({
+            "version": 1,
+            "next_id": 5,
+            "rules": [fwd_record(3, &good), fwd_record(4, &reserved)],
+        });
+        let raw = serde_json::to_vec(&doc).expect("组夹具档");
+        std::fs::write(&path, &raw).expect("写入夹具 net.json");
         {
-            let mut fw = Forwards::load_from(path.clone());
-            let errs = fw.restore().await;
+            let (mut net, errs) = harness::assemble(&path).await;
             assert_eq!(errs.len(), 1, "仅 1026 规则应报错: {errs:?}");
             assert!(errs[0].starts_with("恢复失败: ") && errs[0].contains("1026"));
-            let view = fw.view();
+            let view = net.fw.view();
             assert_eq!(view.len(), 2, "两条规则都须登记");
             assert!(view[0].id == 3 && view[0].ports[0].ok, "id 保号");
             assert!(view[1].id == 4 && !view[1].ports[0].ok);
             assert_eq!(view[1].ports[0].error.as_deref(), Some("端口 1026 为本服务保留"));
             assert_eq!(roundtrip(listen, b"respawn").await, b"respawn", "监听复活");
-            assert_eq!(fs::read_to_string(&path).unwrap(), raw, "restore 永不回写");
-            let extra = fw
-                .add(&loopback_spec(extra_listen, echo.port))
+            assert_eq!(std::fs::read(&path).unwrap(), raw, "load/replay 零写盘");
+            let extra = net
+                .apply_add(
+                    Kind::Forward,
+                    loopback_spec(extra_listen, echo.port),
+                    String::new(),
+                    Auth::None,
+                )
                 .await
                 .expect("next add");
-            assert_eq!(extra.id, 5, "next_id = max(5, 4+1) = 5");
-            fw.remove(3).await.ok();
-            fw.remove(4).await.ok();
-            fw.remove(5).await.ok();
+            assert_eq!(extra, 5, "next_id = max(5, 4+1) = 5");
+            net.apply_remove(Kind::Forward, 3).ok();
+            net.apply_remove(Kind::Forward, 4).ok();
+            net.apply_remove(Kind::Forward, 5).ok();
         }
         echo.task.abort();
-        fs::remove_file(&path).ok();
+        harness::cleanup(&path);
     }
 
     // e) 目标进程不存在：add 成功、经代理 ≤3s 拒连（EOF）不 panic。
@@ -621,14 +590,15 @@ mod tests {
     async fn selftest_e_目标拒连不panic() {
         let listen = free_port().await;
         let dead = free_port().await; // 探测后从不监听
-        let path = selftest_path("e");
+        let path = harness::net_path("fw_e");
+        harness::cleanup(&path);
         {
-            let mut fw = Forwards::new_with_path(path.clone());
-            let rule = fw
-                .add(&loopback_spec(listen, dead))
+            let mut net = harness::empty_net(&path);
+            let id = net
+                .apply_add(Kind::Forward, loopback_spec(listen, dead), String::new(), Auth::None)
                 .await
                 .expect("add ok");
-            assert!(rule.ports[0].ok);
+            assert!(rule_of(&net, id).ports[0].ok);
             let mut c = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, listen)))
                 .await
                 .expect("proxy accepts");
@@ -638,21 +608,23 @@ mod tests {
                 matches!(got, Ok(Ok(0)) | Ok(Err(_))),
                 "目标拒连须以 EOF/错误在 3s 内结束连接"
             );
-            fw.remove(rule.id).await.ok();
+            net.apply_remove(Kind::Forward, id).ok();
         }
-        fs::remove_file(&path).ok();
+        harness::cleanup(&path);
     }
 
-    // f) 损坏字节文件：空表启动且文件字节未被改写。
+    // f) 损坏字节文件：Store fail-soft 空表启动且文件字节未被改写
+    //    （「损坏整档保真」上移为 Store 级关注点，此处按装配链断言）。
     #[tokio::test]
     async fn selftest_f_损坏文件保留() {
-        let path = selftest_path("f");
+        let path = harness::net_path("fw_f");
         let bytes: &[u8] = b"{ not-json \x00\xff\xfe";
-        fs::write(&path, bytes).expect("write corrupt");
-        let fw = Forwards::load_from(path.clone());
-        assert!(fw.view().is_empty(), "损坏文件须空表启动");
-        assert_eq!(fs::read(&path).unwrap().as_slice(), bytes, "不得改写原文件");
-        fs::remove_file(&path).ok();
+        std::fs::write(&path, bytes).expect("write corrupt");
+        let (net, errs) = harness::assemble(&path).await;
+        assert!(errs.is_empty(), "fail-soft 不生恢复错误: {errs:?}");
+        assert!(net.fw.view().is_empty(), "损坏文件须空表启动");
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), bytes, "不得改写原文件");
+        harness::cleanup(&path);
     }
 
     // g) :0 探测端口 + 两个独立注册表并发添加，全部成功且数据可往返。
@@ -663,25 +635,63 @@ mod tests {
         let p1 = free_port().await;
         let p2 = free_port().await;
         let p3 = free_port().await;
-        let path_a = selftest_path("g_a");
-        let path_b = selftest_path("g_b");
+        let path_a = harness::net_path("fw_g_a");
+        let path_b = harness::net_path("fw_g_b");
+        harness::cleanup(&path_a);
+        harness::cleanup(&path_b);
         {
-            let mut fa = Forwards::new_with_path(path_a.clone());
-            let mut fb = Forwards::new_with_path(path_b.clone());
-            let ra = fa.add(&loopback_spec(p1, e1.port)).await.expect("fa r1");
-            let rb = fb.add(&loopback_spec(p2, e2.port)).await.expect("fb r1");
-            let ra2 = fa.add(&loopback_spec(p3, e1.port)).await.expect("fa r2");
-            assert!(ra.ports[0].ok && rb.ports[0].ok && ra2.ports[0].ok);
+            let mut na = harness::empty_net(&path_a);
+            let mut nb = harness::empty_net(&path_b);
+            let ra = na
+                .apply_add(Kind::Forward, loopback_spec(p1, e1.port), String::new(), Auth::None)
+                .await
+                .expect("fa r1");
+            let rb = nb
+                .apply_add(Kind::Forward, loopback_spec(p2, e2.port), String::new(), Auth::None)
+                .await
+                .expect("fb r1");
+            let ra2 = na
+                .apply_add(Kind::Forward, loopback_spec(p3, e1.port), String::new(), Auth::None)
+                .await
+                .expect("fa r2");
+            assert!(ra == 1 && rb == 1, "两夹具各自从水位 1 起发");
+            assert!(rule_of(&na, ra).ports[0].ok);
+            assert!(rule_of(&nb, rb).ports[0].ok);
+            assert!(rule_of(&na, ra2).ports[0].ok);
             assert_eq!(roundtrip(p1, b"one").await, b"one");
             assert_eq!(roundtrip(p2, b"two").await, b"two");
             assert_eq!(roundtrip(p3, b"three").await, b"three");
-            fa.remove(ra.id).await.ok();
-            fa.remove(ra2.id).await.ok();
-            fb.remove(rb.id).await.ok();
+            na.apply_remove(Kind::Forward, ra).ok();
+            na.apply_remove(Kind::Forward, ra2).ok();
+            nb.apply_remove(Kind::Forward, rb).ok();
         }
         e1.task.abort();
         e2.task.abort();
-        fs::remove_file(&path_a).ok();
-        fs::remove_file(&path_b).ok();
+        harness::cleanup(&path_a);
+        harness::cleanup(&path_b);
+    }
+
+    // 冷登记：spec 身体缺失的记录 warn+跳过（不产生半吊子规则）；重复 id 保首。
+    #[tokio::test]
+    async fn 冷登记_身体缺spec_跳条_重复id保首() {
+        let path = harness::net_path("fw_bodyless");
+        harness::cleanup(&path);
+        let doc = serde_json::json!({
+            "version": 1,
+            "next_id": 4,
+            "rules": [
+                {"id": 1, "kind": "forward", "spec": {"note_only": true}},
+                fwd_record(2, &loopback_spec(19501, 19502)),
+                fwd_record(2, &loopback_spec(19503, 19504)),
+            ],
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).expect("写夹具");
+        let (net, errs) = harness::assemble(&path).await;
+        assert!(errs.is_empty(), "跳条/跳重不算恢复错误: {errs:?}");
+        let view = net.fw.view();
+        assert_eq!(view.len(), 1, "无身体记录跳过、重复 id 保首");
+        assert_eq!(view[0].id, 2);
+        assert_eq!(view[0].ports[0].listen, 19501, "保留首个记录");
+        harness::cleanup(&path);
     }
 }

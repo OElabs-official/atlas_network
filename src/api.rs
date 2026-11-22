@@ -48,6 +48,7 @@ use ntex::web;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::net_store::{Auth, Kind};
 use crate::operator::discovery;
 use crate::openai_proxy::RouteTarget;
 use crate::prelude::{self, AppState};
@@ -110,13 +111,13 @@ async fn devices(state: &AppState, _request_state: ()) -> web::HttpResponse {
 /// `[{"id":u32,"spec":str,"ports":[{"listen":u16,"bind":str,"target":str,
 /// "ok":bool,"error":str|null}]}]`（error 仅绑定失败端口非 null）。
 async fn forward_list(state: &AppState, _request_state: ()) -> web::HttpResponse {
-    let snapshot = { state.forwards.lock().await.view() };
+    let snapshot = { state.net.lock().await.fw.view() };
     web::HttpResponse::Ok().json(&snapshot)
 }
 
-/// POST `/forward/add` — 功能：按 DSL 登记转发规则；成功/部分成功同走 200
-/// （失败端口在 ports[].error 内携带），并做对称跨表预检（N1：先读 Proxies
-/// 占用快照即释锁，再动 Forwards）。
+/// POST `/forward/add` — 功能：按 DSL 登记转发规则（`Net::apply_add`：id 由 Store
+/// 签发、跨表占用互查在同锁内直读反代投影、组合落盘一次完成）；成功/部分成功同走
+/// 200（失败端口在 ports[].error 内携带）。
 /// 请求：`{"spec":str}`（转发 DSL）。
 /// 响应：200 RuleState（形同 GET /forward 元素，部分成功含 ports[].error）；
 /// 400 `{"error":str}`（spec 非法 / 监听端口已被反向代理占用）。
@@ -125,46 +126,19 @@ async fn forward_add(
     _request_state: (),
     body: web::types::Json<SpecReq>,
 ) -> web::HttpResponse {
-    // 对称跨表预检（N1）：先读 Proxies 占用快照即释锁，再动 Forwards
-    if let Some(px) = &state.proxies {
-        let expanded = crate::port_forwards::spec::expand(&body.spec);
-        if let Ok(maps) = &expanded {
-            let taken: Vec<u16> = { px.lock().await.occupied_ports() };
-            if let Some(m) = maps.iter().find(|m| taken.contains(&m.listen)) {
-                return web::HttpResponse::BadRequest().json(&ErrorBody {
-                    error: format!("监听端口 {} 已被反向代理占用", m.listen),
-                });
-            }
+    let mut net = state.net.lock().await;
+    match net.apply_add(Kind::Forward, body.spec.clone(), String::new(), Auth::None).await {
+        Ok(id) => {
+            #[expect(clippy::expect_used, reason = "apply_add Ok ⇒ 注册表已登记该 id，同锁视图必然可见")]
+            let rule = net.fw.view().into_iter().find(|r| r.id == id).expect("登记回读");
+            web::HttpResponse::Ok().json(&rule)
         }
-    }
-    let result = {
-        let mut fw = state.forwards.lock().await;
-        fw.add(&body.spec).await
-    };
-    refresh_proxy_peer(state).await;
-    match result {
-        Ok(rule) => web::HttpResponse::Ok().json(&rule),
         Err(msg) => web::HttpResponse::BadRequest().json(&ErrorBody { error: msg }),
     }
 }
 
-/// Forwards 变更后刷新 Proxies 对端占用槽（双向对账，N1 快照即释锁）。
-async fn refresh_proxy_peer(state: &AppState) {
-    if let Some(px) = &state.proxies {
-        let ports: Vec<u16> = state
-            .forwards
-            .lock()
-            .await
-            .occupied()
-            .into_iter()
-            .map(|(_, p)| p)
-            .collect();
-        let slot = px.lock().await.peer_slot();
-        *slot.write().await = ports;
-    }
-}
-
-/// POST `/forward/remove` — 功能：按 id 删除转发规则并联动刷新 Proxies 对端占用槽。
+/// POST `/forward/remove` — 功能：按 id 删除转发规则（`Net::apply_remove`：注册表
+/// 摘除 + 记录摘除 + 落盘，同锁一次完成）。
 /// 请求：`{"id":u32}`。
 /// 响应：200 被删 RuleState；404 `{"error":str}`（id 不存在）。
 async fn forward_remove(
@@ -172,15 +146,15 @@ async fn forward_remove(
     _request_state: (),
     body: web::types::Json<IdReq>,
 ) -> web::HttpResponse {
-    let result = {
-        let mut fw = state.forwards.lock().await;
-        fw.remove(body.id).await
-    };
-    refresh_proxy_peer(state).await;
-    match result {
-        Ok(rule) => web::HttpResponse::Ok().json(&rule),
-        Err(msg) => web::HttpResponse::NotFound().json(&ErrorBody { error: msg }),
+    let mut net = state.net.lock().await;
+    let snapshot = net.fw.view().into_iter().find(|r| r.id == body.id);
+    if let Err(msg) = net.apply_remove(Kind::Forward, body.id) {
+        return web::HttpResponse::NotFound().json(&ErrorBody { error: msg });
     }
+    let Some(rule) = snapshot else {
+        return web::HttpResponse::NotFound().json(&ErrorBody { error: "规则不存在".to_string() });
+    };
+    web::HttpResponse::Ok().json(&rule)
 }
 
 pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
@@ -805,12 +779,9 @@ fn proxy_views(rules: Vec<crate::http_proxy::ProxyRule>, serving: &[u16]) -> Vec
 /// 响应：恒 200 ProxyView 数组
 /// `[{"id":u32,"spec":str,"target":str,"enabled":bool,"ports":[{"listen":u16,
 /// "ok":bool,"error":str}]}]`（error 在 ok=false 时携带中文原因：spec 解析失败/
-/// 已禁用/监听未启动）；降级态（proxies=None）= 空数组 `[]`。
+/// 已禁用/监听未启动）；空表 = 空数组 `[]`（证书面降级由失败缝承载，规则照登）。
 async fn proxy_list(state: &AppState, _request_state: ()) -> web::HttpResponse {
-    let Some(px) = &state.proxies else {
-        return web::HttpResponse::Ok().json(&Vec::<ProxyView>::new());
-    };
-    let snapshot = { px.lock().await.view() };
+    let snapshot = { state.net.lock().await.px.view() };
     let serving: Vec<u16> = state
         .proxy_spawner
         .as_ref()
@@ -818,43 +789,23 @@ async fn proxy_list(state: &AppState, _request_state: ()) -> web::HttpResponse {
     web::HttpResponse::Ok().json(&proxy_views(snapshot, &serving))
 }
 
-/// POST `/proxy/add` — 功能：登记反代规则；跨表预检（N1：先读 Forwards 占用
-/// 快照即释锁，再动 Proxies）。
+/// POST `/proxy/add` — 功能：登记反代规则（`Net::apply_add`：id 由 Store 签发、
+/// 跨表占用互查在同锁内直读转发投影、组合落盘一次完成；本波新增恒 auth=none、
+/// 空 note——缺省 portal 与请求体扩展属 Todo 6）。
 /// 请求：`{"spec":str}`（三段 DSL `地址:内网口:外听口`）。
 /// 响应：200 单条 ProxyView（形同 GET /proxy 元素）；
 /// 400 `{"error":str}` 中文（spec 解析失败，低端口文案含「推荐8443」/
-/// 监听端口已被端口转发占用 / 降级「证书面不可用，反代已降级」）。
+/// 监听端口已被端口转发占用）。
 async fn proxy_add(
     state: &AppState,
     _request_state: (),
     body: web::types::Json<SpecReq>,
 ) -> web::HttpResponse {
-    let Some(px) = &state.proxies else {
-        return web::HttpResponse::BadRequest()
-            .json(&ErrorBody { error: "证书面不可用，反代已降级".to_string() });
-    };
-    let expanded = match crate::http_proxy::spec::expand(&body.spec) {
-        Ok(v) => v,
-        Err(e) => return web::HttpResponse::BadRequest().json(&ErrorBody { error: e }),
-    };
-    let taken: Vec<u16> = {
-        state
-            .forwards
-            .lock()
-            .await
-            .occupied()
-            .into_iter()
-            .map(|(_, p)| p)
-            .collect()
-    };
-    if taken.contains(&expanded.3) {
-        return web::HttpResponse::BadRequest().json(&ErrorBody {
-            error: format!("监听端口 {} 已被端口转发占用", expanded.3),
-        });
-    }
-    let result = { px.lock().await.add(&body.spec).await };
-    match result {
-        Ok(rule) => {
+    let mut net = state.net.lock().await;
+    match net.apply_add(Kind::Proxy, body.spec.clone(), String::new(), Auth::None).await {
+        Ok(id) => {
+            #[expect(clippy::expect_used, reason = "apply_add Ok ⇒ 注册表已登记该 id，同锁视图必然可见")]
+            let rule = net.px.view().into_iter().find(|r| r.id == id).expect("登记回读");
             let serving: Vec<u16> = state
                 .proxy_spawner
                 .as_ref()
@@ -865,23 +816,28 @@ async fn proxy_add(
     }
 }
 
-/// POST `/proxy/remove` — 功能：按 id 删除反代规则（graceful 停监听后端口即刻释放）。
+/// POST `/proxy/remove` — 功能：按 id 删除反代规则（`Net::apply_remove` 同锁摘除
+/// + 落盘；graceful 停监听后端口即刻释放）。
 /// 请求：`{"id":u32}`。
-/// 响应：200 被删 ProxyView；404 `{"error":str}`（id 不存在，文案含「不存在」/
-/// 降级「证书面不可用，反代已降级」）。
+/// 响应：200 被删 ProxyView；404 `{"error":str}`（id 不存在，文案含「不存在」）。
 async fn proxy_remove(
     state: &AppState,
     _request_state: (),
     body: web::types::Json<IdReq>,
 ) -> web::HttpResponse {
-    let Some(px) = &state.proxies else {
-        return web::HttpResponse::NotFound()
-            .json(&ErrorBody { error: "证书面不可用，反代已降级".to_string() });
+    let snapshot = {
+        let mut net = state.net.lock().await;
+        let snap = net.px.view().into_iter().find(|r| r.id == body.id);
+        match net.apply_remove(Kind::Proxy, body.id) {
+            Ok(()) => snap,
+            Err(msg) => {
+                return web::HttpResponse::NotFound().json(&ErrorBody { error: msg });
+            }
+        }
     };
-    let result = { px.lock().await.remove(body.id).await };
-    let rule = match result {
-        Ok(r) => r,
-        Err(msg) => return web::HttpResponse::NotFound().json(&ErrorBody { error: msg }),
+    let Some(rule) = snapshot else {
+        return web::HttpResponse::NotFound()
+            .json(&ErrorBody { error: "规则不存在".to_string() });
     };
     if let Some(sp) = &state.proxy_spawner
         && sp.serving().contains(&rule.outer_port)
@@ -938,6 +894,7 @@ mod tests {
     use super::*;
     use crate::http_proxy::domain::DomainStore;
     use crate::http_proxy::{proxy, tls, Proxies};
+    use crate::net_store::{Net, Store};
     use crate::port_forwards::Forwards;
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -970,11 +927,9 @@ mod tests {
         gated: bool,
     ) -> (prelude::AppState, PathBuf, ntex::server::Server) {
         let dir = tmp(tag);
-        let px = Proxies::new_with_path(dir.join("proxy.json"));
         let spawner = proxy::TlsSpawner::new(tls::CertTable::load(&fixtures()).expect("fixture 表"));
-        let mut px = px;
+        let mut px = Proxies::new();
         px.set_spawner(proxy::into_spawner(&spawner));
-        px.set_peer(std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())));
         let domains = DomainStore::new(
             dir.join("certs"),
             dir.join("ssldomain.json"),
@@ -985,13 +940,12 @@ mod tests {
                 crate::openai_proxy::OpenaiStore::new_with_path(dir.join("openai.json")),
             ))
         });
+        let net_path = dir.join("net.json");
+        let net = Net { store: Store::load(&net_path), fw: Forwards::new(), px, net_path };
         let st = prelude::AppState {
             identity: prelude::Identity { identity: "t4-test".to_string() },
             peers: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            forwards: std::sync::Arc::new(tokio::sync::Mutex::new(Forwards::new_with_path(
-                dir.join("port.json"),
-            ))),
-            proxies: Some(std::sync::Arc::new(tokio::sync::Mutex::new(px))),
+            net: std::sync::Arc::new(tokio::sync::Mutex::new(net)),
             domains: std::sync::Arc::new(domains),
             proxy_spawner: Some(spawner),
             openai,

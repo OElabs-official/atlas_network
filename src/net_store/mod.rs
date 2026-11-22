@@ -10,11 +10,14 @@
 //!   末条删除后 persist 也不回退——id 永不复用。
 //! - `persist`：serde → `{path}.tmp` → `rename` 原子落盘（范式=port_forwards `save()`）。
 //!
-//! Wave1 为独立岛模块：生产调用点随 Todo 3 装配接线到来（整模块 dead_code 豁免）。
-#![expect(dead_code, reason = "Wave1 存储岛：load/persist/水位等调用面随 Todo 3 装配接线落地")]
-
-/// 首启迁移器：旧 port.json / proxy.json → net.json（Todo 2；随本声明纳入上面的 dead_code 豁免带）。
+/// 首启迁移器：旧 port.json / proxy.json → net.json（Todo 2）。
 pub mod migrator;
+/// 单聚合锁的净体：`Net{store, fw, px}` 与写路径编排（`apply_add`/`apply_remove`）。
+mod net;
+pub use net::Net;
+
+#[cfg(test)]
+pub(crate) mod harness;
 
 use std::fs;
 use std::io;
@@ -43,15 +46,8 @@ pub enum Auth {
     Portal,
 }
 
-impl Auth {
-    /// 视图/落盘文案（api 回显用）。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Portal => "portal",
-        }
-    }
-}
+// Auth 的视图文案缝（as_str）随 Todo 5/6 视图回显接线一并引入（YAGNI：
+// 本波无生产消费方，serde 名即线上文案）。
 
 fn default_enabled() -> bool {
     true
@@ -129,7 +125,7 @@ impl Store {
         Self { records, next_id }
     }
 
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self { records: Vec::new(), next_id: 1 }
     }
 
@@ -145,14 +141,27 @@ impl Store {
         self.next_id = self.next_id.max(id.saturating_add(1));
     }
 
-    /// 当前 id 水位（下一条待签发 id）。
+    /// 当前 id 水位（下一条待签发 id）；本波仅测试断言消费（生产写径走 alloc_id/observe）。
+    #[cfg(test)]
     pub fn next_id(&self) -> u32 {
         self.next_id
     }
 
-    /// 记录全集只读视图（保序）。
+    /// 记录全集只读视图（保序）；本波仅测试断言消费（生产写径走 push/remove_record）。
+    #[cfg(test)]
     pub fn records(&self) -> &[NetRecord] {
         &self.records
+    }
+
+    /// 追加一条记录（仅由 `Net::apply_add` 在注册表成功后调用）。
+    pub(crate) fn push(&mut self, record: NetRecord) {
+        self.records.push(record);
+    }
+
+    /// 按 id 摘除记录（id 全局唯一，kind 由调用方定；仅由 `Net::apply_remove` 调用）。
+    pub(crate) fn remove_record(&mut self, id: u32) -> Option<NetRecord> {
+        let idx = self.records.iter().position(|r| r.id == id)?;
+        Some(self.records.remove(idx))
     }
 
     /// 按 kind 取切片（克隆、保序）：注册表 restore 重放切片（D9）。

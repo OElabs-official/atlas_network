@@ -459,10 +459,9 @@ mod tests {
         AppState {
             identity: prelude::Identity { identity: "s25u".to_string() },
             peers: fresh_table(),
-            forwards: Arc::new(tokio::sync::Mutex::new(
-                crate::port_forwards::Forwards::new_with_path(dir.join("disc_selftest.json")),
-            )),
-            proxies: None,
+            net: Arc::new(tokio::sync::Mutex::new(crate::net_store::Net::empty_over(
+                dir.join("disc_selftest_net.json"),
+            ))),
             domains: Arc::new(crate::http_proxy::domain::DomainStore::new(
                 dir.join("selftest_certs"),
                 dir.join("selftest_ssldomain.json"),
