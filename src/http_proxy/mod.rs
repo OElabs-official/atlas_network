@@ -18,7 +18,8 @@
 //! - 规则级认证门（调研 §5-R2）：net.json 记录 auth 枚举随 [`ProxyEvent::Start`]
 //!   全程承载，**唯一 bool↔Auth 映射点在 proxy.rs `into_spawner`（Portal→true）**
 //!   （D13：`start_rule/start_rule_with/Backend.auth` 保持 bool，注入式门测试零改写；
-//!   语义见 proxy.rs `rule_gate`）。运行期新增默认 none（不门控，缺省 portal 属 Todo 6）。
+//!   语义见 proxy.rs `rule_gate`）。注册表按传入枚举登记（不门控=none；
+//!   新增缺省 portal 钉在 API 层 `/proxy/add`，行为变更见 `_docs/261122_net_conf_merge.md`）。
 //! - 治理原语 [`Proxies::set_governance`]（Todo 6 编排消费）：锁内改在记忆记录
 //!   （enabled/auth）并回返应做的挂接动作 [`GovChange`]；**注册表内不落盘、不碰
 //!   spawner**（优雅停/重挂由 API 编排层锁外执行，重挂经 [`Proxies::reattach`]）。
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::net_store::{Auth, NetRecord};
 use crate::prelude;
 
-/// 瞬入参形（原 proxy.json 记录形；与旧 port.json 同构 + enabled/note/auth 扩展）：
+/// 瞬入参形（旧格式 proxy.json 记录形；与旧格式 port.json 同构 + enabled/note/auth 扩展）：
 /// net.json 切片 → FileRule → 登记规则的转换载体，类型续存、序列化职责已消失。
 #[derive(Serialize, Deserialize)]
 struct FileRule {
@@ -748,32 +749,112 @@ mod tests {
         harness::cleanup(&path);
     }
 
-    /// 装配链回归（原「真实路径」语义、机械改锚到夹具）：双记录 net.json
-    /// （一启一停、一 IPv6）全流程 load→slice→attach，视图等值、根文件零触碰。
-    /// todo7: strengthen + snapshot asserts（字节序稳定 + 真实根目录 stat 快照）。
+    /// 装配链回归（原「真实路径」语义、改锚到夹具；Todo 7 语义强化）：
+    /// 双 kind 记录（一转发 + 一反代）net.json 夹具全流程
+    /// load→slice→replay→attach→真实写（`Net::apply_toggle`/`apply_set_auth`），钉死：
+    /// ① **字节序稳定**：真实写后 persist→load→再 persist 产物 pretty 逐字节相同；
+    ///    治理字段恰为记录外层六键、spec 身体仅 `spec` 一键（D12 单一真相源，内层零重复）；
+    /// ② 夹具根（专属子目录）**net.json 之外零产物**（tmp+rename 不留 `.tmp` 残影）；
+    /// ③ 真实根（`prelude::project_dir()` = `~/.config/atlas_network`）的
+    ///    net.json 与旧格式 port.json/proxy.json 三个根文件在本测试前后
+    ///    **absent-or-unchanged**（存在性+size+mtime+全字节快照；夹具带 tag、不占根名）。
     #[tokio::test]
     async fn 真实路径_两规则往返产物() {
-        let path = harness::net_path("px_realrt");
-        harness::cleanup(&path);
+        /// 三件套快照形：(文件名, 快照)；缺席=None，在案=Some{(size, mtime, 全字节)}。
+        type RootSnap = Vec<(String, Option<(u64, std::time::SystemTime, Vec<u8>)>)>;
+        /// 真实根三件套快照：测试前后各取一次，断言 absent-or-unchanged。
+        fn root_snap() -> RootSnap {
+            ["net.json", "port.json", "proxy.json"]
+                .into_iter()
+                .map(|name| {
+                    let p = crate::prelude::project_dir().join(name);
+                    let v = std::fs::metadata(&p).ok().map(|md| {
+                        (md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH), std::fs::read(&p).unwrap_or_default())
+                    });
+                    (name.to_string(), v)
+                })
+                .collect()
+        }
+        let before = root_snap();
+
+        // 夹具专属根：目录内只允许 net.json 一个条目（② 的断言边界）。
+        let dir = harness::fixture("px_realrt.d");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建夹具根目录");
+        let path = dir.join("net.json");
+        let listen = harness::free_port().await;
+        let target = harness::free_port().await;
+        let fw_dsl = format!("127.0.0.1,[{listen}] => localhost,[{target}]");
         let raw = craft(
             &path,
             vec![
-                json!({"id":1,"kind":"proxy","spec":{"spec":"192.168.1.9:80:8443"},"enabled":true,"note":"真机产物","auth":"none"}),
-                json!({"id":2,"kind":"proxy","spec":{"spec":"[fe80::1]:8080:8444"},"enabled":false,"note":"","auth":"none"}),
+                json!({"id":1,"kind":"forward","spec":{"spec":fw_dsl},"enabled":true,"note":"转发留底","auth":"none"}),
+                json!({"id":2,"kind":"proxy","spec":{"spec":"192.168.1.9:80:8443"},"enabled":true,"note":"真机产物","auth":"none"}),
             ],
             3,
         );
-        let (net, errs) = harness::assemble(&path).await;
+        let (mut net, errs) = harness::assemble(&path).await;
         assert!(errs.is_empty(), "全流程零错误: {errs:?}");
+        assert_eq!(net.fw.view().len(), 1, "双 kind 夹具：转发切片登记");
+        assert!(net.fw.view()[0].ports[0].ok, "转发切片真实绑定在听");
         assert_eq!(
             net.px.view(),
-            vec![rule(1, "192.168.1.9:80:8443", true, "真机产物"), rule(2, "[fe80::1]:8080:8444", false, "")],
-            "双记录装配等值（停用规则照常登记、不发 Start）"
+            vec![rule(2, "192.168.1.9:80:8443", true, "真机产物")],
+            "反代切片装配等值（缝世界不真听，事件缺省缝吸收）"
         );
-        assert!(net.fw.view().is_empty(), "无转发切片 = 转发空表");
-        assert_eq!(std::fs::read(&path).unwrap(), raw, "装配链零写盘（真实面 = 夹具面）");
-        // 夹具独立于 ~/.config/atlas_network 根 net.json/port.json/proxy.json（零触碰）。
-        harness::cleanup(&path);
+        assert_eq!(std::fs::read(&path).unwrap(), raw, "load/挂接零写盘（真实面 = 夹具面）");
+
+        // 真实写面经 Net 唯一入口：转发停用（Term+让位）与反代改 portal 各落盘一次。
+        net.apply_toggle(Kind::Forward, 1, false).await.expect("停用转发 ok");
+        net.apply_set_auth(2, Auth::Portal).expect("反代改 portal ok");
+        let pretty = std::fs::read(&path).expect("apply_* 已落盘");
+        assert_ne!(pretty, raw, "紧凑夹具档经真实写转 pretty 产物");
+
+        // ① persist→load→再 persist：产物逐字节相同（字段序稳定）。
+        Store::load(&path).persist(&path).expect("再 persist");
+        assert_eq!(std::fs::read(&path).unwrap(), pretty, "往返产物字节序稳定");
+        let doc: serde_json::Value = serde_json::from_slice(&pretty).expect("产物合法 JSON");
+        assert_eq!(doc["version"], 1);
+        assert_eq!(doc["next_id"], 3, "治理写不推水位、不回退");
+        let want = ["auth", "enabled", "id", "kind", "note", "spec"];
+        let rules = doc["rules"].as_array().expect("rules 数组");
+        assert_eq!(rules.len(), 2, "双记录往返齐在");
+        for r in rules {
+            let mut ks: Vec<String> = r.as_object().expect("记录对象").keys().cloned().collect();
+            ks.sort();
+            assert_eq!(ks, want, "治理字段只在记录外层（恰六键）");
+            assert_eq!(
+                r["spec"].as_object().expect("spec 身体").keys().collect::<Vec<_>>(),
+                ["spec"],
+                "内层零治理重复（D12）"
+            );
+        }
+        assert_eq!(rules[0]["kind"], "forward");
+        assert_eq!(rules[0]["enabled"], false, "停用已入库");
+        assert_eq!(rules[1]["auth"], "portal", "改认证已入库（pretty 冒号后空格形）");
+
+        // 产物再装配（往返）：冷形态占口回显、portal/note 还原、再次零写盘。
+        let (again, errs) = harness::assemble(&path).await;
+        assert!(errs.is_empty(), "往返再装配零错误: {errs:?}");
+        let fv = again.fw.view();
+        assert!(!fv[0].enabled && fv[0].ports[0].ok, "disabled 冷形态 = 占口未听（ok:true）");
+        assert!(again.fw.occupied().iter().any(|(_, p)| *p == listen), "停用仍占口（D10）");
+        let pv = again.px.view();
+        assert_eq!(pv[0].auth, Auth::Portal, "auth 治理变更自 net.json 还原");
+        assert_eq!(pv[0].note, "真机产物", "note 保真");
+        assert_eq!(std::fs::read(&path).unwrap(), pretty, "再装配零写盘");
+
+        // ② 夹具根零产物：唯一条目 = net.json（无 .tmp 残影、无他档）。
+        let mut entries: Vec<String> = std::fs::read_dir(&dir)
+            .expect("读夹具根")
+            .map(|e| e.expect("目录条目").file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["net.json".to_string()], "net.json 之外零产物");
+
+        std::fs::remove_dir_all(&dir).expect("清夹具根");
+        // ③ 真实根三件套前后 absent-or-unchanged。
+        assert_eq!(root_snap(), before, "真实根 net.json/port.json/proxy.json 全程零触碰");
     }
 
     /// ② 治理原语：auth none→portal 返回 Reattach 且**不自行发事件**；Todo-6 式

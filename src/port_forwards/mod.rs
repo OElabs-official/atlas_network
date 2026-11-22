@@ -634,7 +634,7 @@ mod tests {
         net.fw.view().into_iter().find(|r| r.id == id).expect("登记可见")
     }
 
-    // a) echo 目标端到端字节往返 + net.json 记录钉死（原 port.json 字节断言改锚到 Store）。
+    // a) echo 目标端到端字节往返 + net.json 记录钉死（旧格式 port.json 字节断言改锚到 Store）。
     #[tokio::test]
     async fn selftest_a_端到端回环() {
         let echo = start_echo().await;

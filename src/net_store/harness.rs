@@ -1,7 +1,8 @@
 //! cfg(test) 夹具：per-test tag 的临时 net.json 之上的 Net 装配（两注册表与装配链测试共用）。
 //!
 //! 夹具一律落 `prelude::project_dir()` 下 `net_harness_*` 前缀（与既有 selftest_* 同根
-//! 不互踩；**绝不占用 net.json/port.json/proxy.json 三个根文件名**——真实根文件零触碰）。
+//! 不互踩；**绝不占用根 net.json 与旧格式 port.json/proxy.json 根文件名**——
+//! 真实根文件零触碰，`真实路径_两规则往返产物` 带前后快照钉死）。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

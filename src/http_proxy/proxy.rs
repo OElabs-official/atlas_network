@@ -25,7 +25,7 @@
 //! path-shadowing）；其余请求过 cookie 门：未认证浏览器 HTML GET → 303 本地
 //! `/login?next=…`、API/ws 升级 → 401 JSON（拒绝响应 no-store 由 auth 模块给出，
 //! ws 因此天然同门）；已过门但带 `Origin` 且非同源（[`auth::origin_ok`]）的升级
-//! → 401，泵起前即拒。`auth:false` 规则零行为变化；auth 未启用（无 auth.json）
+//! → 401，泵起前即拒。`auth:none` 规则零行为变化；auth 未启用（无 auth.json）
 //! 时即使规则 on 也直通（fail-soft 与 1026 面同语义）。
 //!
 //! 已知边界：`workers(1)` 下前后端泵为本地任务，无跨线程开销（不变）。

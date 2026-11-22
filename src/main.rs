@@ -152,6 +152,7 @@ async fn main() -> std::io::Result<()> {
     // ── 网络段接线（net.json 单一真相源，计划 net-conf-merge Todo 3）──
     // 首启迁移在 CLI 动作之后（--hash-password/--install 不触配置）、一切装载之前；
     // 迁移失败不致命（net.json 缺席 → 下次启动重迁移自愈）。
+    // 迁移输入 = 旧格式 port.json/proxy.json 两文件（合成后改名 *.migrated 留底）。
     let dir = prelude::project_dir();
     let net_path = dir.join("net.json");
     match net_store::migrator::migrate_if_needed(
