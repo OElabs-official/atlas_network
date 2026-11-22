@@ -13,6 +13,9 @@
 //! Wave1 为独立岛模块：生产调用点随 Todo 3 装配接线到来（整模块 dead_code 豁免）。
 #![expect(dead_code, reason = "Wave1 存储岛：load/persist/水位等调用面随 Todo 3 装配接线落地")]
 
+/// 首启迁移器：旧 port.json / proxy.json → net.json（Todo 2；随本声明纳入上面的 dead_code 豁免带）。
+pub mod migrator;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
