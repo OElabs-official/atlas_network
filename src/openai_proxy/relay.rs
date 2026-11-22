@@ -948,10 +948,12 @@ mod tests {
         panic!("relay 服务 5s 未就绪");
     }
 
-    fn empty_store() -> Arc<RwLock<OpenaiStore>> {
-        Arc::new(RwLock::new(OpenaiStore::new_with_path(
-            prelude::project_dir().join("openai_relay_disposable.json"),
-        )))
+    /// 空存储夹具：落 serve()/unit_state() 的 per-test 目录内（测试产物不得落真实 config 目录，夹具随 per-test 目录整体清理）。
+    /// tag 须与同用例 serve()/unit_state() 的 tag 一致；新建目录仅作防御，serve()/unit_state() 会先清后建同一路径。
+    fn empty_store(tag: &str) -> Arc<RwLock<OpenaiStore>> {
+        let dir = prelude::project_dir().join(format!("openai_relay_{tag}"));
+        std::fs::create_dir_all(&dir).ok();
+        Arc::new(RwLock::new(OpenaiStore::new_with_path(dir.join("store.json"))))
     }
 
     async fn route_on(store: &Arc<RwLock<OpenaiStore>>, url: &str, route: &str, model: &str) -> u32 {
@@ -1050,7 +1052,7 @@ mod tests {
 
     #[ntex::test]
     async fn miss_404中文壳与空表同径_非503() {
-        let store = empty_store();
+        let store = empty_store("miss");
         let (_st, dir, handle) = serve("miss", 18740, Some(Arc::clone(&store))).await;
         route_on(&store, "http://127.0.0.1:1/v1", "known-route", "real-m").await;
         let (code, _, body) = call(18740, "POST", "/v1/chat/completions", &[("Authorization", SENTINEL.into())], Some(r#"{"model":"gpt-x","messages":[]}"#));
@@ -1059,7 +1061,7 @@ mod tests {
         assert!(text.contains("模型 gpt-x 无路由"), "中文壳: {text}");
         assert!(text.contains(r#""type":"invalid_request_error""#) && text.contains(r#""code":"model_not_found""#), "{text}");
         // 空表 = 正常 A1 miss 路径（非 503 降级）
-        let empty = empty_store();
+        let empty = empty_store("miss");
         let (code, _, _) = call(18740, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"any"}"#));
         let _ = &empty;
         assert_eq!(code, 404, "空表仍 404 壳非 503");
@@ -1077,7 +1079,7 @@ mod tests {
 
     #[ntex::test]
     async fn 坏JSON与缺model各400壳_unicode边界不误伤() {
-        let (_st, dir, handle) = serve("badjson", 18742, Some(empty_store())).await;
+        let (_st, dir, handle) = serve("badjson", 18742, Some(empty_store("badjson"))).await;
         let (code, _, body) = call(18742, "POST", "/v1/chat/completions", &[], Some("not json {{"));
         let text = String::from_utf8_lossy(&body).into_owned();
         assert_eq!(code, 400);
@@ -1101,7 +1103,7 @@ mod tests {
 
     #[ntex::test]
     async fn 体超2MB_413中文壳() {
-        let (_st, dir, handle) = serve("too_big", 18743, Some(empty_store())).await;
+        let (_st, dir, handle) = serve("too_big", 18743, Some(empty_store("too_big"))).await;
         let huge = " ".repeat(MAX_BODY_BYTES + 64); // JSON 顶层空白合法，但体量先行触限
         let (code, _, body) = call(18743, "POST", "/v1/chat/completions", &[], Some(&huge));
         let text = String::from_utf8_lossy(&body).into_owned();
@@ -1113,7 +1115,7 @@ mod tests {
 
     #[ntex::test]
     async fn dead_port_502壳上游错误型() {
-        let store = empty_store();
+        let store = empty_store("dead");
         let (_st, dir, handle) = serve("dead", 18744, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{}/v1", dead_port()), "gpt-a", "real-m").await;
         let (code, _, body) = call(18744, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
@@ -1129,7 +1131,7 @@ mod tests {
     async fn 注入300ms窗_静默上游504壳() {
         let _w = window_lock().await;
         let (be, _, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("timeout");
         let (_st, dir, handle) = serve("timeout", 18745, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         set_header_timeout(Duration::from_millis(300));
@@ -1146,7 +1148,7 @@ mod tests {
     #[ntex::test]
     async fn model改写_凭证替换_URL防双缀_query透传与计量() {
         let (be, hits, last) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("echo");
         let (st, dir, handle) = serve("echo", 18746, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-gpt-9").await;
         let (code, _, body) = call(
@@ -1180,7 +1182,7 @@ mod tests {
     #[ntex::test]
     async fn stream无options注入include_usage且CL恒等_false不注入() {
         let (be, _, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("inject");
         let (_st, dir, handle) = serve("inject", 18747, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let (code, _, body) = call(
@@ -1220,7 +1222,7 @@ mod tests {
     async fn 上游400体原样透传_不被壳包裹() {
         const RAW: &[u8] = r#"{"error":{"message":"上游说不行","type":"provider_error"},"request_id":"raw-400"}"#.as_bytes();
         let (be, _, _) = fake_upstream(FakeCfg { status: 400, body: RAW, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("passthru");
         let (st, dir, handle) = serve("passthru", 18748, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let (code, head, body) = call(18748, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a"}"#));
@@ -1245,7 +1247,7 @@ mod tests {
             content_type: "text/event-stream",
             ..Default::default()
         });
-        let store = empty_store();
+        let store = empty_store("sse");
         let (st, dir, handle) = serve("sse", 18749, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let (code, head, body) = call(
@@ -1278,7 +1280,7 @@ mod tests {
             extra_head: "Cache-Control: max-age=7\r\n",
             ..Default::default()
         });
-        let store = empty_store();
+        let store = empty_store("sse_hdr");
         let (_st, dir, handle) = serve("sse_hdr", 18750, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let (code, head, _) = call(18750, "POST", "/v1/chat/completions", &[], Some(r#"{"model":"gpt-a","stream":true}"#));
@@ -1297,7 +1299,7 @@ mod tests {
             content_type: "text/event-stream",
             ..Default::default()
         });
-        let store = empty_store();
+        let store = empty_store("sse_tok");
         let (st, dir, handle) = serve("sse_tok", 18751, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let (code, _, _) = call(18751, "POST", "/v1/chat/completions", &[], Some(std::str::from_utf8(PROMPT_BODY).unwrap()));
@@ -1314,7 +1316,7 @@ mod tests {
 
     #[ntex::test]
     async fn catchall_深路径与任意方法404壳跨斜杠() {
-        let (_st, dir, handle) = serve("catchall", 18752, Some(empty_store())).await;
+        let (_st, dir, handle) = serve("catchall", 18752, Some(empty_store("catchall"))).await;
         let (code, _, body) = call(18752, "POST", "/v1/foo/bar", &[], Some(r#"{"model":"x"}"#));
         let text = String::from_utf8_lossy(&body).into_owned();
         assert_eq!(code, 404, "{text}");
@@ -1380,7 +1382,7 @@ mod tests {
             hold_after: Some(Duration::from_millis(1500)), // 上游吊链不早终 → 唯一终账路 = 断连 Drop
             ..Default::default()
         });
-        let store = empty_store();
+        let store = empty_store("disconnect");
         let (st, dir, handle) = serve("disconnect", 18753, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let mut s = TcpStream::connect(("127.0.0.1", 18753)).expect("连接");
@@ -1413,7 +1415,7 @@ mod tests {
             echo: true,
             ..Default::default()
         });
-        let store = empty_store();
+        let store = empty_store("inflight");
         let (_st, dir, handle) = serve("inflight", 18754, Some(Arc::clone(&store))).await;
         let eid = route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let store2 = Arc::clone(&store);
@@ -1440,7 +1442,7 @@ mod tests {
     async fn embeddings路径参数化_usage无completion按零计() {
         const EMB: &[u8] = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"real-emb","usage":{"prompt_tokens":5,"total_tokens":5}}"#;
         let (be, _, last) = fake_upstream(FakeCfg { body: EMB, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("embed");
         let (st, dir, handle) = serve("embed", 18755, Some(Arc::clone(&store))).await;
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "emb-a", "real-emb").await;
         let (code, _, body) = call(18755, "POST", "/v1/embeddings", &[], Some(r#"{"model":"emb-a","input":"hi"}"#));
@@ -1460,7 +1462,7 @@ mod tests {
     #[ignore = "真面 QA：python3 SSE 上游 + 全量 App（手动/证据采集专用）"]
     async fn qa_真面SSE演示_python上游与计量对账() {
         use std::process::{Command, Stdio};
-        let (st, dir, handle) = serve("qa_sse", 18760, Some(empty_store())).await;
+        let (st, dir, handle) = serve("qa_sse", 18760, Some(empty_store("qa_sse"))).await;
         let store = st.openai.clone().expect("QA 装配含 store");
         // python3 假上游：POST 任意路径回固定 SSE（两条 delta + usage 末块 + [DONE]）
         let mut child = Command::new("python3")
@@ -1554,7 +1556,7 @@ mod tests {
     #[ntex::test]
     async fn Bearer缺失或错token_401_OpenAI壳不触上游() {
         let (be, hits, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("bearer");
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-m").await;
         let (st, dir) = unit_state("bearer", Some(Arc::clone(&store)));
         let cfg = bearer_cfg();
@@ -1587,7 +1589,7 @@ mod tests {
     #[ntex::test]
     async fn Bearer正确token达既有主链_改写与凭证替换照常() {
         let (be, hits, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("bearer_ok");
         route_on(&store, &format!("http://127.0.0.1:{be}/v1"), "gpt-a", "real-gpt-9").await;
         let (st, dir) = unit_state("bearer_ok", Some(Arc::clone(&store)));
         let (req, payload, _) = ntex::web::test::TestRequest::post()
@@ -1609,7 +1611,7 @@ mod tests {
     async fn relay关闭态_Pass直通_落既有miss路径() {
         // relay.enabled=false（缝注默认 cfg）→ 无 Authorization 不 401，
         // 行为与既往逐字一致：空表 miss 落 404 壳。
-        let (st, dir) = unit_state("relay_off", Some(empty_store()));
+        let (st, dir) = unit_state("relay_off", Some(empty_store("relay_off")));
         let (req, payload, _) = ntex::web::test::TestRequest::post()
             .uri("/v1/chat/completions")
             .payload(r#"{"model":"any"}"#)
@@ -1664,7 +1666,7 @@ srv = http.server.HTTPServer(('127.0.0.1', port), H)
 while not done.is_set():
     srv.handle_request()
 ";
-        let (st, dir, handle) = serve("qa_pool", 18802, Some(empty_store())).await;
+        let (st, dir, handle) = serve("qa_pool", 18802, Some(empty_store("qa_pool"))).await;
         let store = st.openai.clone().expect("QA 装配含 store");
         let mut ka = Command::new("python3")
             .args(["-c", PY_FN, "18800", "503", "{\"first\":\"503\"}"])
@@ -1773,7 +1775,7 @@ while not done.is_set():
     #[ntex::test]
     async fn 池切换_连接败首死次活_200且改写落次目标() {
         let (b2, hits2, last2) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("pool_dead");
         let (st, dir, handle) = serve("pool_dead", 18780, Some(Arc::clone(&store))).await;
         let d = add_ep(&store, &format!("http://127.0.0.1:{}/v1", dead_port())).await;
         let a = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
@@ -1798,7 +1800,7 @@ while not done.is_set():
         let _w = window_lock().await;
         let (b1, hits1, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
         let (b2, hits2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("pool_timeout");
         let (_st, dir, handle) = serve("pool_timeout", 18781, Some(Arc::clone(&store))).await;
         let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
         let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
@@ -1818,7 +1820,7 @@ while not done.is_set():
     async fn 池切换_上游500首败次活_200且败跳体不入账() {
         let (b1, hits1, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-500", ..Default::default() });
         let (b2, hits2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("pool_500");
         let (st, dir, handle) = serve("pool_500", 18782, Some(Arc::clone(&store))).await;
         let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
         let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
@@ -1840,7 +1842,7 @@ while not done.is_set():
     async fn 池切换_上游429触发切换_200() {
         let (b1, hits1, _) = fake_upstream(FakeCfg { status: 429, body: b"slow-down", ..Default::default() });
         let (b2, hits2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("pool_429");
         let (_st, dir, handle) = serve("pool_429", 18783, Some(Arc::clone(&store))).await;
         let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
         let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
@@ -1857,7 +1859,7 @@ while not done.is_set():
     async fn 上游5xx链尽原样透传_末跳体逐字节_单record兜底() {
         const RAW: &[u8] = "上游503中文错误体".as_bytes();
         let (b1, hits1, last) = fake_upstream(FakeCfg { status: 503, body: RAW, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("pool_503x");
         let (st, dir, handle) = serve("pool_503x", 18784, Some(Arc::clone(&store))).await;
         let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
         route_pool(&store, "gpt-a", &[(e1, "real-m")]).await;
@@ -1883,7 +1885,7 @@ while not done.is_set():
         const RAW: &[u8] = r#"{"error":{"message":"上游拒了"}}"#.as_bytes();
         let (bh, _, _) = fake_upstream(FakeCfg { status: 400, body: RAW, ..Default::default() });
         let (bb, hitsb, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("ups_400");
         let (st, dir, handle) = serve("ups_400", 18785, Some(Arc::clone(&store))).await;
         let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
         let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
@@ -1904,7 +1906,7 @@ while not done.is_set():
     async fn 升档空闲优先_升档服务_upscale_count一() {
         let (bh, hits_h, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
         let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("ups_idle");
         let (st, dir, handle) = serve("ups_idle", 18786, Some(Arc::clone(&store))).await;
         let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
         let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
@@ -1927,7 +1929,7 @@ while not done.is_set():
     async fn 升档满员_走基座_fallback_count一() {
         let (bh, hits_h, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
         let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("ups_busy");
         let (st, dir, handle) = serve("ups_busy", 18787, Some(Arc::clone(&store))).await;
         let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
         let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
@@ -1958,7 +1960,7 @@ while not done.is_set():
     async fn 升档成员全503_退基座_败跳guard即落() {
         let (bh, hits_h, _) = fake_upstream(FakeCfg { status: 503, body: b"hi-503", ..Default::default() });
         let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("ups_503");
         let (st, dir, handle) = serve("ups_503", 18787 + 1, Some(Arc::clone(&store))).await;
         let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
         let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
@@ -1983,7 +1985,7 @@ while not done.is_set():
             ..Default::default()
         });
         let (bb, hits_b, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("ups_sse");
         let (st, dir, handle) = serve("ups_sse", 18789, Some(Arc::clone(&store))).await;
         let base = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
         let hi = add_ep(&store, &format!("http://127.0.0.1:{bh}/v1")).await;
@@ -2017,7 +2019,7 @@ while not done.is_set():
     async fn 环容灾ABA_visited第二跳止_不重试基座() {
         let (ba, hits_a, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-A", ..Default::default() });
         let (bb, hits_b, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-B", ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("fo_ring");
         let (_st, dir, handle) = serve("fo_ring", 18790, Some(Arc::clone(&store))).await;
         let a = add_ep(&store, &format!("http://127.0.0.1:{ba}/v1")).await;
         let b = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
@@ -2041,7 +2043,7 @@ while not done.is_set():
         let (bd, hd, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-D", ..Default::default() });
         let (be, he, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-E", ..Default::default() });
         let (bf, hf, _) = fake_upstream(FakeCfg { status: 503, body: b"hop-F", ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("fo_chain5");
         let (st, dir, handle) = serve("fo_chain5", 18791, Some(Arc::clone(&store))).await;
         let mut eps = Vec::new();
         for p in [ba, bb, bc, bd, be, bf] {
@@ -2068,7 +2070,7 @@ while not done.is_set():
     async fn 容灾指针用自带model改写_真实回源名可观测() {
         let (ba, _, _) = fake_upstream(FakeCfg { status: 500, body: b"hop-A", ..Default::default() });
         let (bb, hb, last) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("fo_model");
         let (st, dir, handle) = serve("fo_model", 18792, Some(Arc::clone(&store))).await;
         let a = add_ep(&store, &format!("http://127.0.0.1:{ba}/v1")).await;
         let b = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
@@ -2100,7 +2102,7 @@ while not done.is_set():
         const OK: &[u8] = br#"{"choices":[{"message":{"content":"ok"}}]}"#;
         let (ba, _, _) = fake_upstream(FakeCfg { status: 502, body: b"hop-502", ..Default::default() });
         let (bb, _, _) = fake_upstream(FakeCfg { body: OK, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("fo_rec");
         let (st, dir, handle) = serve("fo_rec", 18796, Some(Arc::clone(&store))).await;
         let a = add_ep(&store, &format!("http://127.0.0.1:{ba}/v1")).await;
         let b = add_ep(&store, &format!("http://127.0.0.1:{bb}/v1")).await;
@@ -2128,7 +2130,7 @@ while not done.is_set():
         // 全程持窗锁且收尾复原（f3 收口）：与其余改窗用例全序列化，短窗不外漏。
         let _w = window_lock().await;
         let (b1, _, _) = fake_upstream(FakeCfg { silent: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("pool_mix");
         let (st, dir, handle) = serve("pool_mix", 18793, Some(Arc::clone(&store))).await;
         let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
         let e2 = add_ep(&store, &format!("http://127.0.0.1:{}/v1", dead_port())).await;
@@ -2154,7 +2156,7 @@ while not done.is_set():
             ..Default::default()
         });
         let (b2, h2, _) = fake_upstream(FakeCfg { echo: true, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("sse_break");
         let (st, dir, handle) = serve("sse_break", 18794, Some(Arc::clone(&store))).await;
         let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
         let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
@@ -2178,7 +2180,7 @@ while not done.is_set():
         const OK: &[u8] = br#"{"choices":[{"message":{"content":"ok"}}]}"#;
         let (b1, h1, _) = fake_upstream(FakeCfg { status: 502, body: b"hop-502", ..Default::default() });
         let (b2, h2, _) = fake_upstream(FakeCfg { body: OK, ..Default::default() });
-        let store = empty_store();
+        let store = empty_store("pool_rec");
         let (st, dir, handle) = serve("pool_rec", 18795, Some(Arc::clone(&store))).await;
         let e1 = add_ep(&store, &format!("http://127.0.0.1:{b1}/v1")).await;
         let e2 = add_ep(&store, &format!("http://127.0.0.1:{b2}/v1")).await;
