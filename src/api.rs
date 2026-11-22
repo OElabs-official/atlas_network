@@ -739,13 +739,16 @@ struct ProxyPort {
     error: String,
 }
 
-/// GET /proxy 单规则形（id/spec/target/ports，镜像 RuleState 惯例）。
+/// GET /proxy 单规则形（id/spec/target/enabled/auth/note/ports，镜像 RuleState 惯例；
+/// auth="none"|"portal" 经 [`Auth::as_str`]、note 原样——治理字段 additive 回显）。
 #[derive(Serialize)]
 struct ProxyView {
     id: u32,
     spec: String,
     target: String,
     enabled: bool,
+    auth: String,
+    note: String,
     ports: Vec<ProxyPort>,
 }
 
@@ -767,6 +770,8 @@ fn proxy_views(rules: Vec<crate::http_proxy::ProxyRule>, serving: &[u16]) -> Vec
                 id: r.id,
                 spec: r.spec,
                 target: format!("{}:{}", r.src_addr, r.inner_port),
+                auth: r.auth.as_str().to_string(),
+                note: r.note,
                 enabled: r.enabled,
                 ports: vec![ProxyPort { listen: outer, ok, error }],
             }
@@ -777,9 +782,10 @@ fn proxy_views(rules: Vec<crate::http_proxy::ProxyRule>, serving: &[u16]) -> Vec
 /// GET `/proxy` — 功能：反代规则登记快照（锁仅覆盖取快照）。
 /// 请求：无请求体、无 query。
 /// 响应：恒 200 ProxyView 数组
-/// `[{"id":u32,"spec":str,"target":str,"enabled":bool,"ports":[{"listen":u16,
-/// "ok":bool,"error":str}]}]`（error 在 ok=false 时携带中文原因：spec 解析失败/
-/// 已禁用/监听未启动）；空表 = 空数组 `[]`（证书面降级由失败缝承载，规则照登）。
+/// `[{"id":u32,"spec":str,"target":str,"enabled":bool,"auth":"none"|"portal",
+/// "note":str,"ports":[{"listen":u16,"ok":bool,"error":str}]}]`（error 在 ok=false
+/// 时携带中文原因：spec 解析失败/已禁用/监听未启动）；空表 = 空数组 `[]`
+/// （证书面降级由失败缝承载，规则照登）。
 async fn proxy_list(state: &AppState, _request_state: ()) -> web::HttpResponse {
     let snapshot = { state.net.lock().await.px.view() };
     let serving: Vec<u16> = state
@@ -790,8 +796,9 @@ async fn proxy_list(state: &AppState, _request_state: ()) -> web::HttpResponse {
 }
 
 /// POST `/proxy/add` — 功能：登记反代规则（`Net::apply_add`：id 由 Store 签发、
-/// 跨表占用互查在同锁内直读转发投影、组合落盘一次完成；本波新增恒 auth=none、
-/// 空 note——缺省 portal 与请求体扩展属 Todo 6）。
+/// 跨表占用互查在同锁内直读转发投影、组合落盘一次完成；auth/note 已按枚举/字符串
+/// 贯通 `px.add_gated`，本波请求体未扩展、恒传 `Auth::None`+空 note——缺省 portal
+/// 与 `ProxyAddReq` 属 Todo 6，行为逐字节不变）。
 /// 请求：`{"spec":str}`（三段 DSL `地址:内网口:外听口`）。
 /// 响应：200 单条 ProxyView（形同 GET /proxy 元素）；
 /// 400 `{"error":str}` 中文（spec 解析失败，低端口文案含「推荐8443」/
@@ -1147,6 +1154,9 @@ mod tests {
         assert_eq!(code, 200, "{body}");
         assert!(body.contains("\"listen\":18721") && body.contains("\"ok\":true"), "{body}");
         assert!(body.contains("\"target\":\"1.2.3.4:80\""), "{body}");
+        // 治理字段 additive 回显（本波 add 恒 none/空 note；缺省 portal 属 Todo 6）。
+        assert!(body.contains("\"auth\":\"none\"") && body.contains("\"note\":\"\""), "{body}");
+        assert!(body.contains("\"enabled\":true"), "{body}");
         let (code, body) = http(P, "GET", "/proxy", None);
         assert_eq!(code, 200, "{body}");
         assert!(body.contains("18721"), "{body}");

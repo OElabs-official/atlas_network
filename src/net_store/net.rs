@@ -55,8 +55,9 @@ impl Net {
             Kind::Proxy => {
                 let fw_taken: Vec<u16> =
                     self.fw.occupied().into_iter().map(|(_, p)| p).collect();
-                // Auth→bool 桥（⑥）：Portal→true 只发生在注册表边界，事件/后端保持 bool。
-                self.px.add_gated(id, &dsl, auth == Auth::Portal, &note, &fw_taken)?;
+                // auth 枚举直传注册表（全链唯一 bool 映射点在 proxy.rs into_spawner，
+                // D13）；note 按值入瞬入参形，记录侧仍持原值（低频路径、一次 clone）。
+                self.px.add_gated(id, &dsl, auth, note.clone(), &fw_taken)?;
             }
         }
         let record =

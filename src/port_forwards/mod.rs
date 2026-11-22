@@ -313,6 +313,7 @@ impl Forwards {
     ///   （保留口 / 对侧占用 `peer_taken` / 自表占用除自身；违例记 ok:false+中文错误、继续）
     ///   → bind → spawn；RuleState 整体重建（binds/ports 全替换、enabled=true、note 保留）。
     ///   部分失败仅 warn、规则整体仍 enabled=true（视图 ok:false 如实回显）。
+    ///
     /// 未知 id → `规则不存在`。
     #[cfg_attr(
         not(test),
@@ -610,16 +611,12 @@ mod tests {
             .expect("tagged bind");
         let port = l.local_addr().expect("tagged addr").port();
         let task = tokio::spawn(async move {
-            loop {
-                match l.accept().await {
-                    Ok((mut s, _)) => {
-                        tokio::spawn(async move {
-                            let _ = s.write_all(tag).await;
-                            let _ = s.shutdown().await;
-                        });
-                    }
-                    Err(_) => break,
-                }
+            // 定标应答器与回显器同形；accept Err 退出（while let 形免 while_let_loop 告警）。
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.write_all(tag).await;
+                    let _ = s.shutdown().await;
+                });
             }
         });
         Tagged { port, task }

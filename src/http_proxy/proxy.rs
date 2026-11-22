@@ -19,8 +19,8 @@
 //!   按覆盖/合并处理，单一出现。
 //! - 后端拒绝升级（非 101 透传）与非 WS Upgrade 的 501 各记一行 `log::warn!`。
 //!
-//! 规则级认证门（proxy.json 规则 `"auth": true`，调研 §5-R2）：`be.auth` 时在
-//! Upgrade 分支**之前**过 [`rule_gate`]——本地门户三件（`GET /login`、`POST /login`、
+//! 规则级认证门（net.json 记录 `auth:"portal"`，经 [`into_spawner`] 单点 bool 化，
+//! 调研 §5-R2）：`be.auth` 时在 Upgrade 分支**之前**过 [`rule_gate`]——本地门户三件（`GET /login`、`POST /login`、
 //! `POST /logout`）由 atlas 自身应答（拥有 /login 的后端在该规则端口被遮蔽，
 //! path-shadowing）；其余请求过 cookie 门：未认证浏览器 HTML GET → 303 本地
 //! `/login?next=…`、API/ws 升级 → 401 JSON（拒绝响应 no-store 由 auth 模块给出，
@@ -53,6 +53,7 @@ use ntex::ws::error::{WsClientError, WsError};
 use ntex::ws::{WsClient, WsClientConfig};
 
 use crate::auth::{self, AuthCfg};
+use crate::net_store::Auth;
 use super::tls::CertTable;
 
 /// 默认连接超时（计划钉死 3s；测试可注入短值）。
@@ -75,7 +76,8 @@ struct Backend {
     timeout: Duration,
     ws_ping_interval: Duration,
     ws_idle_timeout: Duration,
-    /// 规则级认证门（proxy.json `"auth"`）：true → 全部流量先过 [`rule_gate`]。
+    /// 规则级认证门（Start 事件 auth 枚举经 into_spawner 单点映射：Portal→true）：
+    /// true → 全部流量先过 [`rule_gate`]。
     auth: bool,
     /// 判定用认证配置（生产 = `auth::config()` 一次装载；测试注入启用态 cfg，
     /// 因测试机通常无 auth.json → 全局默认 disabled，不能驱动启用路径）。
@@ -725,6 +727,9 @@ impl TlsSpawner {
 }
 
 /// 适配 T1 [`Spawner`](super::Spawner) 事件缝：Start→start、Stop→stop_sync。
+/// **全链唯一 bool↔Auth 映射点（D13）**：Start 载荷的 auth 枚举在此（且仅在此）
+/// bool 化后交 [`TlsSpawner::start_rule`]（`start_rule/start_rule_with/Backend.auth`
+/// 保持 bool，注入式门测试零改写）。
 /// 弱引用：属主释放后投递返回中文 Err（镜像缝语义：仅告警）。
 pub fn into_spawner(spawner: &Arc<TlsSpawner>) -> super::Spawner {
     let weak = Arc::downgrade(spawner);
@@ -734,7 +739,11 @@ pub fn into_spawner(spawner: &Arc<TlsSpawner>) -> super::Spawner {
         };
         match ev {
             super::ProxyEvent::Start { outer, backend, auth } => {
-                s.start_rule(*outer, backend, *auth)
+                let gated = match auth {
+                    Auth::Portal => true,
+                    Auth::None => false,
+                };
+                s.start_rule(*outer, backend, gated)
             }
             super::ProxyEvent::Stop { outer } => s.stop_sync(*outer),
         }
@@ -1073,7 +1082,7 @@ mod tests {
         seam(&super::super::ProxyEvent::Start {
             outer: 18411,
             backend: format!("127.0.0.1:{be}"),
-            auth: false,
+            auth: Auth::None,
         })
         .expect("缝启动");
         let r = tls_request(18411, Some("localhost"), true, None, "").await;

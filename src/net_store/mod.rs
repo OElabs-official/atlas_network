@@ -46,8 +46,16 @@ pub enum Auth {
     Portal,
 }
 
-// Auth 的视图文案缝（as_str）随 Todo 5/6 视图回显接线一并引入（YAGNI：
-// 本波无生产消费方，serde 名即线上文案）。
+impl Auth {
+    /// 视图文案（GET /proxy 的 ProxyView.auth 回显；与 serde 线上名同字，
+    /// 单一文案来源，视图层不再各自手写字符串）。
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Portal => "portal",
+        }
+    }
+}
 
 fn default_enabled() -> bool {
     true
