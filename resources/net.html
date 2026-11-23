@@ -586,6 +586,16 @@ C 区（域名）：  单一主机名。</pre>
   var polling = {};       /* 各轮询在途标记（防同区叠请求） */
   var lastForward = [], lastProxy = [], lastDomains = [];
   var proxyKnown = false, domainsKnown = false; /* 联动数据未就位不出徽标（防伪「未入库」/伪「空闲」） */
+  /* 渲染幂等闸（F2-MAJOR-1）：各区指纹=该区全部渲染输入；与上次实际渲染逐字节相同则跳过
+     重建（保 aria-live/焦点/选区）。缓存仅在实际渲染时更新→首轮与数据变化必渲染；
+     降级恢复由 setUnavailable 显形（失败期 DOM 未被清，未变内容原样即真值）。 */
+  var renderedFp = { forward: null, proxy: null, domains: null };
+  function fpGuard(region, input) {
+    var fp = JSON.stringify(input);
+    if (renderedFp[region] === fp) return false;
+    renderedFp[region] = fp;
+    return true;
+  }
   var bodies = {
     forward: document.querySelector('[data-region-body="forward"]'),
     proxy: document.querySelector('[data-region-body="proxy"]'),
@@ -757,6 +767,7 @@ C 区（域名）：  单一主机名。</pre>
 
   /* ---------- A 区渲染：id + spec + note（空则省）+ 逐端口灯（原文逐字）+ 开关/删除 ---------- */
   function renderForward() {
+    if (!fpGuard("forward", lastForward)) return;
     var box = bodies.forward;
     box.replaceChildren();
     if (!lastForward.length) {
@@ -801,6 +812,7 @@ C 区（域名）：  单一主机名。</pre>
     return el("span", "badge", String(auth == null ? "" : auth)); /* 防御分支：原样不崩 */
   }
   function renderProxy() {
+    if (!fpGuard("proxy", [lastProxy, lastDomains, domainsKnown])) return; /* 未入库徽标依赖域名库+就位位 */
     var box = bodies.proxy;
     box.replaceChildren();
     if (!lastProxy.length) {
@@ -845,6 +857,7 @@ C 区（域名）：  单一主机名。</pre>
 
   /* ---------- C 区渲染：域名单行 + 空闲联动 + 删除 ---------- */
   function renderDomains() {
+    if (!fpGuard("domains", [lastDomains, lastProxy, proxyKnown])) return; /* 空闲徽标依赖规则段+就位位 */
     var box = bodies.domains;
     box.replaceChildren();
     if (!lastDomains.length) {
@@ -912,7 +925,7 @@ C 区（域名）：  单一主机名。</pre>
   });
 
   /* ---------- 页头名片：GET /id 一次性填充三个 data-idcard 锚 ---------- */
-  fetch("/id", { credentials: "same-origin" }).then(function (r) {
+  fetch("/id", { cache: "no-store", credentials: "same-origin" }).then(function (r) {
     if (r.status === 401) { markAuthExpired(); return null; }
     if (!r.ok) return null;
     return r.json();
