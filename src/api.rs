@@ -9,7 +9,8 @@
 //! | `/login`                  | GET    | 无请求体 → 200 内嵌登录页（`text/html`，no-store；处理者 `auth::login_get`） |
 //! | `/login`                  | POST   | JSON `{user,pass}` 或表单 `user`,`pass` → 302（`?next=` 白名单）/ 200 `{"ok":true}` + `Set-Cookie: atlas_session`；401/503/415 错误壳（`auth::login_post`） |
 //! | `/logout`                 | POST   | 无 body 要求 → 204 + 过期式 Set-Cookie 清会话（幂等；`auth::logout`） |
-//! | `/`                       | GET    | 无请求体 → 200 `{"program","version","identity"}` 名片 |
+//! | `/`                       | GET    | 无请求体 → 303 固定跳转 `Location: /dashboard/net.html`（无 query 透传、无 content 协商；机器读者改读 `/id`） |
+//! | `/id`                     | GET    | 无请求体 → 200 `{"program","version","identity"}` 名片（261123 自 `/` 原形迁入，响应逐字节不变） |
 //! | `/devices`                | GET    | 无请求体 → 200 PeerView 数组（对端身份列表） |
 //! | `/forward`                | GET    | 无请求体 → 200 RuleState 数组（逐端口 ok/error；含 enabled/note 治理回显） |
 //! | `/forward/add`            | POST   | `{"spec":str,"auth"?:str,"note"?:str}`（auth 出现且 ≠"none" → 400 防静默吞；note 入库回显）→ 200 RuleState（部分成功含 ports[].error）/ 400 `{"error"}` |
@@ -36,11 +37,12 @@
 //! | `/openai/metrics`         | GET    | 无请求体 → 200 `{totals, window, slots[60], loads:{"<端点id>":u64}, now:u64(ms)}`（totals 含 upscale/failover/fallback 计数；loads 每端点在途实时数；恒 200，含降级态=loads 空对象） |
 //! | `/v1/models`              | GET    | 无请求体 → 200 `{"object":"list","data":[..]}`（routes 键合成，不转发） |
 //! | `/dashboard/ai.html`      | GET    | 无请求体 → 200 内嵌 AI 仪表板页（`resources/ai.html` include_str!；`text/html` + no-store；受 cookie 门管辖不豁免） |
+//! | `/dashboard/net.html`     | GET    | 无请求体 → 200 内嵌网络控制台页（`resources/net.html` include_str!；`text/html` + no-store；受 cookie 门管辖不豁免） |
 //! | `/v1/{_tail}*` ★          | ANY    | catch-all：以上未命中的 /v1 任意路径 → 404 OpenAI 中文壳 |
 //!
 //! **认证门控**（auth.json `auth.enabled=true` 且 `gate.api=true` 时生效）：
 //! main.rs 单一 `from_fn` 中间件对**本表除 `/login`、`/logout`、`/v1` 前缀外的
-//! 全部路由**（含 `/dashboard/ai.html`）做 cookie 会话校验——未认证 HTML GET
+//! 全部路由**（含 `/`、`/id`、`/dashboard/ai.html`、`/dashboard/net.html`）做 cookie 会话校验——未认证 HTML GET
 //! （`Accept: text/html`）→ 303 `/login?next=…`、其余 → 401
 //! `{"error":"unauthorized"}`；`/v1` 面豁免 cookie 门，改由
 //! `auth::relay_authorize` 自查 `Authorization: Bearer`（下一装配包接线 relay.rs）。
@@ -134,10 +136,23 @@ struct ErrorBody {
     error: String,
 }
 
-/// GET `/` — 功能：本机名片，其它设备据此识别“这是谁、什么版本”。
+/// GET `/` — 功能：控制台入口固定跳转（运维者敲根路径即达网络控制台）。
+/// 请求：无请求体；不透传 query、不做 content 协商（恒 303，机器读者改读
+/// [`id_card`]（GET `/id`）取名片）。
+/// 响应：恒 303 `Location: /dashboard/net.html` + `Cache-Control: no-store`
+/// （门态未认证先到门：303 `/login?next=/`，登录后回跳本处理者再 303 达页）。
+async fn root_redirect() -> web::HttpResponse {
+    web::HttpResponse::SeeOther()
+        .header(header::LOCATION, "/dashboard/net.html")
+        .header(header::CACHE_CONTROL, "no-store")
+        .build()
+}
+
+/// GET `/id` — 功能：本机名片，其它设备据此识别“这是谁、什么版本”
+/// （261123 起自 `/` 原形迁入，响应逐字节不变；门控地位 = 旧 `/`，不豁免）。
 /// 请求：无请求体、无 query。
 /// 响应：恒 200 `{"program":str,"version":str,"identity":str}`。
-async fn index(state: &AppState, _request_state: ()) -> web::HttpResponse {
+async fn id_card(state: &AppState, _request_state: ()) -> web::HttpResponse {
     web::HttpResponse::Ok().json(&Welcome {
         program: prelude::PROGRAM,
         version: prelude::VERSION,
@@ -244,7 +259,8 @@ pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
             .route(web::post().to(crate::auth::login_post)),
     );
     cfg.route("/logout", web::post().to(crate::auth::logout));
-    cfg.route("/", web::get().to_with_state(index));
+    cfg.route("/", web::get().to(root_redirect));
+    cfg.route("/id", web::get().to_with_state(id_card));
     cfg.route("/devices", web::get().to_with_state(devices));
     cfg.route("/forward", web::get().to_with_state(forward_list));
     cfg.route("/forward/add", web::post().to_with_state(forward_add));
@@ -283,6 +299,7 @@ pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
     // AI 仪表板页（不收 AppState，走常规 extractor，同 login 门户先例；受 App 上
     // 挂的 cookie 门管辖，allowlist 之外不豁免）。
     cfg.route("/dashboard/ai.html", web::get().to(dashboard_ai));
+    cfg.route("/dashboard/net.html", web::get().to(dashboard_net));
     crate::openai_proxy::relay::config_unknown_tail(cfg);
 }
 
@@ -778,6 +795,22 @@ async fn dashboard_ai(_req: web::HttpRequest) -> web::HttpResponse {
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .body(AI_DASHBOARD)
+}
+
+/// 网络控制台页（编译期内嵌，单二进制哲学同 [`dashboard_ai`]；Todo 1 落契约
+/// 骨架，三区交互逻辑属 Todo 2）。
+const NET_DASHBOARD: &str = include_str!("../resources/net.html");
+
+/// GET `/dashboard/net.html` — 功能：网络控制台页（内嵌单文件；受 App 上挂的
+/// cookie 门管辖，allowlist 之外不豁免——未认证 HTML GET 到不了本处理者）。
+/// 请求：无请求体；响应头镜像登录页（`auth/login.rs::login_get` 样板）。
+/// 响应：恒 200（门后）`text/html; charset=utf-8` + `Cache-Control: no-store`
+/// + 页面全文；未认证由门控中间件回 303÷401。
+async fn dashboard_net(_req: web::HttpRequest) -> web::HttpResponse {
+    web::HttpResponse::Ok()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(NET_DASHBOARD)
 }
 
 /// GET `/v1/models` — 功能：以 routes 键合成 OpenAI models 列表（本地合成，
@@ -2366,6 +2399,116 @@ mod tests {
         let (code, _) = http(P, "POST", "/proxy/toggle", Some(r#"{"id":1,"enabled":true}"#));
         assert_eq!(code, 204, "撤障后重开: {code}");
         assert!(tcp_open(18971), "自然恢复服务");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ─────────────────── 261123 控制台路由：`/` 303 · `/id` 名片 · net.html 投递 ───────────────────
+
+    /// 取响应头里的 Location 行（小写、逐字），无则 panic。
+    fn location_line(raw: &str) -> String {
+        raw.split("\r\n")
+            .find(|l| l.to_lowercase().starts_with("location:"))
+            .expect("3xx 必带 Location")
+            .to_lowercase()
+    }
+
+    #[ntex::test]
+    async fn 路由_根GET恒303直达网络控制台() {
+        // 无门态：GET / 恒 303（无 query 透传、无 content 协商——不看 Accept）。
+        let (_st, dir, handle) = serve("net_root303", 18730).await;
+        let (code, raw) = http(18730, "GET", "/", None);
+        assert_eq!(code, 303, "GET / 恒 303: {raw}");
+        assert_eq!(
+            location_line(&raw),
+            "location: /dashboard/net.html",
+            "Location 逐字节（无 query 透传）: {raw}"
+        );
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_id名片三字段逐字节() {
+        // GET /id = 旧 `/` 名片原形迁入（响应逐字节不变；serve_full 装配
+        // identity = "t4-test"，PROGRAM/VERSION 取 prelude 实值）。
+        let (_st, dir, handle) = serve("net_idcard", 18731).await;
+        let (code, raw) = http(18731, "GET", "/id", None);
+        assert_eq!(code, 200, "{raw}");
+        let want = format!(
+            "{{\"program\":\"{}\",\"version\":\"{}\",\"identity\":\"t4-test\"}}",
+            prelude::PROGRAM,
+            prelude::VERSION
+        );
+        assert!(raw.ends_with(&want), "名片三字段实值且键序不变: {raw}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_net页面投递200与三区锚点() {
+        // 页面 200 测试形（镜像 ai.html 用例）：响应头镜像登录页 +
+        // 响应体 = include_str! 资源恒等 + 三区 data-region 锚点在体。
+        let (_st, dir, handle) = serve("net_page", 18732).await;
+        let page = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/net.html"))
+            .expect("resources/net.html 可读");
+        let page = String::from_utf8(page).expect("net.html utf-8");
+        let (code, raw) = http(18732, "GET", "/dashboard/net.html", None);
+        assert_eq!(code, 200, "{code}");
+        let head = raw.split("\r\n\r\n").next().unwrap_or_default().to_lowercase();
+        assert!(head.contains("content-type: text/html"), "{head}");
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert!(
+            head.contains(&format!("content-length: {}", page.len())),
+            "body 字节数 = 资源文件: {head}"
+        );
+        assert!(raw.ends_with(&page), "响应体 = include_str! 资源恒等");
+        for anchor in ["forward", "proxy", "domains"] {
+            assert!(
+                raw.contains(&format!("data-region=\"{anchor}\"")),
+                "缺 data-region 锚点 {anchor}"
+            );
+        }
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_控制台页门控回跳与名片不豁免() {
+        // 门态镜像 ai.html 用例（303÷401 分流）：未认证 HTML GET 页面 → 303
+        // /login?next=/dashboard/net.html；HTML GET / 先到门（IS-1 双跳预期形：
+        // 登录后回跳 root_redirect 再 303 达页）；`/id` 不豁免 → JSON 面 401。
+        let (_st, dir, handle) = serve_gated("net_page_gate", 18733).await;
+        let (code, raw) = http_hdr(
+            18733,
+            "GET",
+            "/dashboard/net.html",
+            None,
+            &[("Accept", "text/html,application/xhtml+xml")],
+        );
+        assert_eq!(code, 303, "未认证 HTML GET 须 303: {raw}");
+        assert_eq!(
+            location_line(&raw),
+            "location: /login?next=/dashboard/net.html",
+            "回跳须指控制台页: {raw}"
+        );
+        assert!(raw.to_lowercase().contains("cache-control: no-store"), "{raw}");
+        let (code, raw) = http_hdr(
+            18733,
+            "GET",
+            "/",
+            None,
+            &[("Accept", "text/html,application/xhtml+xml")],
+        );
+        assert_eq!(code, 303, "门态根路径先到门: {raw}");
+        assert_eq!(
+            location_line(&raw),
+            "location: /login?next=/",
+            "门态 next = 原路径 /（非控制台页——root_redirect 在门后）: {raw}"
+        );
+        let (code, raw) = http(18733, "GET", "/id", None);
+        assert_eq!(code, 401, "/id 门态不豁免须 401: {raw}");
+        assert!(raw.contains("unauthorized"), "{raw}");
         handle.stop(true).await;
         std::fs::remove_dir_all(&dir).ok();
     }

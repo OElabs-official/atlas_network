@@ -1,0 +1,244 @@
+<!doctype html>
+<!-- Atlas NetWork 网络控制台（GET /dashboard/net.html 内嵌投递）。本文件当前为
+     Todo 1 契约骨架页：令牌层 + 页头 + 三区容器 + 页脚就位，三区交互 JS 属 Todo 2。
+     数据契约（实况形 = 页面渲染唯一依据；服务端 net.json 唯一真相，动作后整表重读）：
+       GET /id             → 页头名片 {"program","version","identity"}
+       GET /forward        → [{"id","spec","enabled","note","ports":[{"listen","bind","target","ok","error"|null}]}]
+                             （error 中文仅失败端口；部分成功 = 规则在、红灯行）
+       GET /proxy          → [{"id","spec","target"("src:inner_port"),"enabled","auth","note",
+                               "ports":[{"listen"(外口；0=解析失败),"ok","error"(中文)}]}]
+                             （auth 恒 ∈ {"none","portal"}；页面保留「未识别值原样」纯前端防御分支）
+       GET /proxy/domains  → ["dom",…]（去重/小写/排序）
+       POST /forward/add   {"spec","note"?,"auth"?（auth 仅 "none" 可出现）} → 200 RuleState / 400 {"error"}
+       POST /proxy/add     {"spec","auth","note"}（页面恒显式三字段）→ 200 ProxyView / 400 {"error"}
+       POST /forward/toggle {"id","enabled"} → 204 / 400 / 404 {"error"}
+       POST /proxy/toggle  {"id","enabled"} → 204 / 400 / 404 {"error"} / 500（重挂失败，enabled 不回滚——重读见真相）
+       POST /forward/remove {"id"} → 200 被删 RuleState / 404 {"error"}
+       POST /proxy/remove  {"id"} → 200 被删 ProxyView / 404 {"error"}
+       POST /proxy/domain/add|remove {"domain"} → 200 域名 / 400|404 {"error"}
+       判定：2xx = 成功 → 整表重读；任何非 2xx 解析 {"error"} 逐字浮条（缺壳退状态码
+       显示）→ 再整表重读。三区独立 2s 轮询、失败静默重试、单区失败「暂不可用」占位。
+     Errata（设计稿 v2 §3 早于写面战役的三处口径差，以本块为权威）：
+       E1 toggle 实收 {"id","enabled"} 两字段（稿 §3 单 {"id"} 形已废）。
+       E2 add 不收 enabled 初值：初始停用 = 两步 add → toggle；第二步失败 = 浮条 +
+          重读实况为准（不乐观回滚）。
+       E3 页面 auth 选择器缺省「无」且**恒显式发** auth:"none"（与后端 /proxy/add
+          缺省 portal 有意差异）；转发面 auth 仅 "none" 可出现。
+     fetch 纪律：全部 fetch 不设含 text/html 的 Accept（会话过期走 401 JSON 通道）；
+       轮询恒 cache:"no-store"；401 → 停全部轮询 + 常驻横幅 + /login?next=/dashboard/net.html；
+       写请求在途禁用对应控件防双击；所有动态值仅 textContent 入 DOM（XSS 纪律）。
+     门控：auth 启用时未认证 HTML GET 本页 → 服务端门 303 /login?next=/dashboard/net.html。
+     自包含单文件：无外部资源（无 CDN / 无 webfont）。
+     设计血统：与 resources/login.html、resources/ai.html 同一 M3 令牌契约——① 层
+     整表逐字沿用（暗色基准表 + prefers-color-scheme:light 亮色覆盖，令牌名两主题
+     整表不变）。 -->
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>网络控制台 · Atlas NetWork</title>
+<link rel="icon" href="data:,">
+<style>
+/* ============================================================
+   ① M3 TOKEN 层 —— 与 prime dashboard.html 同一数值契约；两主题整表定义
+   ============================================================ */
+:root{
+  /* 字体：系统栈（本页零 webfont；家族序参照 prime --d4-font / agentflow --e-font） */
+  --an-font:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;
+
+  --md-sys-shape-corner-none:0px;            --md-sys-shape-corner-extra-small:4px;
+  --md-sys-shape-corner-small:8px;           --md-sys-shape-corner-medium:12px;
+  --md-sys-shape-corner-large:16px;          --md-sys-shape-corner-large-increased:20px;
+  --md-sys-shape-corner-extra-large:28px;    --md-sys-shape-corner-full:9999px;
+
+  --md-sys-elevation-level0:0px; --md-sys-elevation-level1:1px; --md-sys-elevation-level2:3px;
+  --md-sys-elevation-level3:6px; --md-sys-elevation-level4:8px;
+
+  --md-sys-space0:0px;   --md-sys-space25:2px;  --md-sys-space50:4px;   --md-sys-space75:6px;
+  --md-sys-space100:8px; --md-sys-space125:10px;--md-sys-space150:12px; --md-sys-space175:14px;
+  --md-sys-space200:16px;--md-sys-space250:20px;--md-sys-space300:24px; --md-sys-space400:32px;
+  --md-sys-space500:40px;--md-sys-space600:48px;
+
+  --md-sys-state-hover-opacity:.08;   --md-sys-state-focus-opacity:.10;
+  --md-sys-state-pressed-opacity:.10; --md-sys-state-dragged-opacity:.16;
+  --md-sys-state-disabled-opacity:.38;
+  --md-sys-state-disabled-layer-opacity:.12; /* 禁用态状态层（on-surface 12%） */
+  --md-sys-state-focus-thickness:3px; --md-sys-state-focus-outer-offset:2px;
+
+  --md-sys-motion-duration-short1:50ms;   --md-sys-motion-duration-short2:100ms;
+  --md-sys-motion-duration-short3:150ms;  --md-sys-motion-duration-short4:200ms;
+  --md-sys-motion-duration-medium1:250ms; --md-sys-motion-duration-medium2:300ms;
+  --md-sys-motion-duration-medium4:400ms;
+  --md-sys-motion-duration-long1:450ms;   --md-sys-motion-duration-long2:500ms;
+  --md-sys-motion-easing-standard:cubic-bezier(0.2,0,0,1);
+  --md-sys-motion-easing-standard-decelerate:cubic-bezier(0,0,0,1);
+  --md-sys-motion-easing-emphasized-decelerate:cubic-bezier(0.05,0.7,0.1,1);
+  --md-sys-motion-easing-linear:cubic-bezier(0,0,1,1);
+
+  --md-sys-typescale-headline-small-size:26px; --md-sys-typescale-headline-small-line-height:34px;
+  --md-sys-typescale-title-large-size:24px;    --md-sys-typescale-title-large-line-height:30px;
+  --md-sys-typescale-title-large-weight:400;
+  --md-sys-typescale-body-large-size:18px;     --md-sys-typescale-body-large-line-height:26px;
+  --md-sys-typescale-body-medium-size:16px;    --md-sys-typescale-body-medium-line-height:22px;
+  --md-sys-typescale-body-small-size:14px;     --md-sys-typescale-body-small-line-height:18px;
+  --md-sys-typescale-label-large-size:16px;    --md-sys-typescale-label-large-line-height:22px;
+  --md-sys-typescale-label-large-weight:500;
+  --md-sys-typescale-label-medium-size:14px;   --md-sys-typescale-label-medium-line-height:18px;
+  --md-sys-typescale-label-small-size:13px;    --md-sys-typescale-label-small-line-height:18px;
+  --md-sys-typescale-label-small-weight:500;   --md-sys-typescale-label-small-tracking:.1px;
+}
+
+/* ===== 主题 A：暗色 —— 基准表（OS 未偏好亮色时生效；prime dark 同表） ===== */
+:root{
+  --md-sys-color-primary:#D0BCFF;            --md-sys-color-on-primary:#381E72;
+  --md-sys-color-primary-container:#4F378B;  --md-sys-color-on-primary-container:#EADDFF;
+  --md-sys-color-secondary:#CCC2DC;          --md-sys-color-on-secondary:#332D41;
+  --md-sys-color-secondary-container:#4A4458;--md-sys-color-on-secondary-container:#E8DEF8;
+  --md-sys-color-error:#F2B8B5;              --md-sys-color-on-error:#601410;
+  --md-sys-color-error-container:#8C1D18;    --md-sys-color-on-error-container:#F9DEDC;
+  --md-sys-color-background:#141218;         --md-sys-color-on-background:#E6E0E9;
+  --md-sys-color-surface:#141218;            --md-sys-color-on-surface:#E6E0E9;
+  --md-sys-color-surface-variant:#49454F;    --md-sys-color-on-surface-variant:#CAC4D0;
+  --md-sys-color-outline:#938F99;            --md-sys-color-outline-variant:#49454F;
+  --md-sys-color-scrim:#000000;              --md-sys-color-shadow:#000000;
+  --md-sys-color-surface-container-lowest:#0F0D13; --md-sys-color-surface-container-low:#141218;
+  --md-sys-color-surface-container:#211F26;  --md-sys-color-surface-container-high:#2B2930;
+  --md-sys-color-surface-container-highest:#36343B;
+  --md-sys-color-surface-dim:#141218;        --md-sys-color-surface-bright:#3B383E;
+  color-scheme:dark;
+}
+
+/* ===== 主题 B：亮色 —— 跟随 OS 覆盖基准暗色表（令牌名逐字不变；prime light 同表） ===== */
+@media(prefers-color-scheme:light){
+:root{
+  --md-sys-color-primary:#6750A4;            --md-sys-color-on-primary:#FFFFFF;
+  --md-sys-color-primary-container:#EADDFF;  --md-sys-color-on-primary-container:#4F378B;
+  --md-sys-color-secondary:#625B71;          --md-sys-color-on-secondary:#FFFFFF;
+  --md-sys-color-secondary-container:#E8DEF8;--md-sys-color-on-secondary-container:#4A4458;
+  --md-sys-color-error:#B3261E;              --md-sys-color-on-error:#FFFFFF;
+  --md-sys-color-error-container:#F9DEDC;    --md-sys-color-on-error-container:#8C1D18;
+  --md-sys-color-background:#FFFBFE;         --md-sys-color-on-background:#1D1B20;
+  --md-sys-color-surface:#FEF7FF;            --md-sys-color-on-surface:#1D1B20;
+  --md-sys-color-surface-variant:#E7E0EC;    --md-sys-color-on-surface-variant:#49454F;
+  --md-sys-color-outline:#79747E;            --md-sys-color-outline-variant:#CAC4D0;
+  --md-sys-color-scrim:#000000;              --md-sys-color-shadow:#000000;
+  --md-sys-color-surface-container-lowest:#FFFFFF; --md-sys-color-surface-container-low:#F7F2FA;
+  --md-sys-color-surface-container:#F3EDF7;  --md-sys-color-surface-container-high:#ECE6F0;
+  --md-sys-color-surface-container-highest:#E6E0E9;
+  --md-sys-color-surface-dim:#DED8E1;        --md-sys-color-surface-bright:#FEF7FF;
+  color-scheme:light;
+}
+}
+
+/* ============================================================
+   ② 页面骨架（Todo 1 布局底座；三区控件样式随 Todo 2 交互落地）
+   ============================================================ */
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{min-height:100%}
+body{
+  min-height:100dvh;display:flex;flex-direction:column;gap:var(--md-sys-space300);
+  max-width:1080px;margin:0 auto;width:100%;
+  padding:var(--md-sys-space250) var(--md-sys-space200)
+           calc(var(--md-sys-space250) + env(safe-area-inset-bottom));
+  background:var(--md-sys-color-background);color:var(--md-sys-color-on-background);
+  font-family:var(--an-font);
+  font-size:var(--md-sys-typescale-body-medium-size);
+  line-height:var(--md-sys-typescale-body-medium-line-height);
+  -webkit-font-smoothing:antialiased;
+}
+[hidden]{display:none !important}
+::selection{background:var(--md-sys-color-primary-container);color:var(--md-sys-color-on-primary-container)}
+
+/* 页头：标题 + 名片三字段（GET /id 实值，data-idcard 为 JS 填充锚）+ 互链位 */
+header.bar{display:flex;flex-direction:column;gap:var(--md-sys-space75)}
+header.bar h1{
+  font-weight:400;
+  font-size:var(--md-sys-typescale-headline-small-size);
+  line-height:var(--md-sys-typescale-headline-small-line-height);
+}
+header.bar .idcard{
+  display:flex;flex-wrap:wrap;gap:var(--md-sys-space50) var(--md-sys-space150);
+  color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-label-small-size);
+  line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);
+  letter-spacing:var(--md-sys-typescale-label-small-tracking);
+}
+header.bar nav{display:flex;gap:var(--md-sys-space100)}
+
+/* 三区：section[data-region] = 渲染分区根；unavailable = 单区降级占位 */
+main{display:flex;flex-direction:column;gap:var(--md-sys-space250)}
+section[data-region]{
+  display:flex;flex-direction:column;gap:var(--md-sys-space150);
+  padding:var(--md-sys-space250);
+  background:var(--md-sys-color-surface-container);
+  border-radius:var(--md-sys-shape-corner-large);
+  box-shadow:
+    0 var(--md-sys-elevation-level1) 2px color-mix(in srgb,var(--md-sys-color-shadow) 30%,transparent),
+    0 1px 3px 1px color-mix(in srgb,var(--md-sys-color-shadow) 15%,transparent);
+}
+section[data-region] h2{
+  font-size:var(--md-sys-typescale-title-large-size);
+  line-height:var(--md-sys-typescale-title-large-line-height);
+  font-weight:var(--md-sys-typescale-title-large-weight);
+}
+.region-body{display:flex;flex-direction:column;gap:var(--md-sys-space100)}
+.unavailable{
+  padding:var(--md-sys-space200);
+  border:1px dashed var(--md-sys-color-outline);
+  border-radius:var(--md-sys-shape-corner-medium);
+  color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-body-small-size);
+  line-height:var(--md-sys-typescale-body-small-line-height);
+}
+
+footer{
+  color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-body-small-size);
+  line-height:var(--md-sys-typescale-body-small-line-height);
+}
+@media (prefers-reduced-motion:reduce){*{animation:none;transition:none}}
+</style>
+</head>
+<body>
+<header class="bar">
+  <h1>网络控制台</h1>
+  <p class="idcard" aria-label="本机名片">
+    <span data-idcard="program"></span>
+    <span data-idcard="version"></span>
+    <span data-idcard="identity"></span>
+  </p>
+  <nav aria-label="页头互链"></nav>
+</header>
+
+<main>
+  <section data-region="forward" aria-live="polite">
+    <h2>端口转发</h2>
+    <div class="region-body" data-region-body="forward"></div>
+    <p class="unavailable" data-unavailable="forward" hidden>暂不可用</p>
+  </section>
+
+  <section data-region="proxy" aria-live="polite">
+    <h2>HTTPS 域名反代</h2>
+    <div class="region-body" data-region-body="proxy"></div>
+    <p class="unavailable" data-unavailable="proxy" hidden>暂不可用</p>
+  </section>
+
+  <section data-region="domains" aria-live="polite">
+    <h2>域名证书库</h2>
+    <div class="region-body" data-region-body="domains"></div>
+    <p class="unavailable" data-unavailable="domains" hidden>暂不可用</p>
+  </section>
+</main>
+
+<footer>请经本控制台或 API 修改规则；手改配置文件需重启生效。</footer>
+
+<script>
+// 三区交互（轮询/渲染/表单/浮条/401 横幅）属 Todo 2；本页当前为空脚本骨架，
+// 加载零 console error。
+(function () {
+  "use strict";
+})();
+</script>
+</body>
+</html>

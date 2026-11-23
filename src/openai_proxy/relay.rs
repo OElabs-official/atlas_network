@@ -938,9 +938,10 @@ mod tests {
         .bind(("127.0.0.1", port), ntex::SharedCfg::default())
         .expect("relay 环回绑定")
         .run();
-        // 就绪轮询（有界 ≤5s）：connect + 一次真实 GET 200
+        // 就绪轮询（有界 ≤5s）：connect + 一次真实 GET 200。探针挂 `/devices`
+        //（恒 200 空数组、零状态耦合）；`/` 自 261123 起恒 303 不可作就绪信号。
         for _ in 0..100 {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() && call(port, "GET", "/", &[], None).0 == 200 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() && call(port, "GET", "/devices", &[], None).0 == 200 {
                 return (st, dir, handle);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
