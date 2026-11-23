@@ -29,9 +29,11 @@
        写请求在途禁用对应控件防双击；所有动态值仅 textContent 入 DOM（XSS 纪律）。
      门控：auth 启用时未认证 HTML GET 本页 → 服务端门 303 /login?next=/dashboard/net.html。
      自包含单文件：无外部资源（无 CDN / 无 webfont）。
-     设计血统：与 resources/login.html、resources/ai.html 同一 M3 令牌契约——① 层
-     整表逐字沿用（暗色基准表 + prefers-color-scheme:light 亮色覆盖，令牌名两主题
-     整表不变）。 -->
+      设计血统：与 resources/login.html、resources/ai.html 同一 M3 令牌契约——① 层
+      整表逐字沿用（暗色基准表 + prefers-color-scheme:light 亮色覆盖，令牌名两主题
+      整表不变）。
+      261123 Todo 2 追记：三区轮询/渲染/表单/开关/删除/域名增删/联动徽标/浮条/401
+      横幅已全量落地；组件层（③）仅引用 --md-sys-* 令牌，几何数值沿 ai.html 同族。 -->
 <html lang="zh">
 <head>
 <meta charset="utf-8">
@@ -197,6 +199,248 @@ footer{
   font-size:var(--md-sys-typescale-body-small-size);
   line-height:var(--md-sys-typescale-body-small-line-height);
 }
+
+/* ============================================================
+   ③ 组件层（Todo 2）——颜色/字号/间距/圆角全部 --md-sys-* 令牌；
+      组件几何数值抄自 ai.html 同族组件（.row/.fld/.btn/.tbtn/.snackbar 配方）
+   ============================================================ */
+svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+
+/* 页头互链/退出 chip（链与按钮同肤；a.chip 显式去 UA 下划线） */
+.chip{
+  display:inline-flex;align-items:center;gap:var(--md-sys-space75);
+  padding:5px var(--md-sys-space150);border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container);
+  font-family:inherit;
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);letter-spacing:var(--md-sys-typescale-label-small-tracking);
+}
+a.chip{text-decoration:none}
+button.chip{border:none;cursor:pointer;touch-action:manipulation}
+.chip:focus-visible{outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);outline-offset:var(--md-sys-state-focus-outer-offset)}
+.chip:disabled{opacity:var(--md-sys-state-disabled-opacity);cursor:default}
+
+/* 常驻横幅（会话过期 authBan，ai.html .notice 同款） */
+.notice{
+  display:flex;align-items:flex-start;gap:var(--md-sys-space100);
+  padding:var(--md-sys-space100) var(--md-sys-space150);
+  background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container);
+  border-radius:var(--md-sys-shape-corner-small);
+  font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
+}
+.notice svg.ic{margin-top:1px}
+.notice a{color:inherit;font-weight:var(--md-sys-typescale-label-large-weight);text-decoration:underline}
+
+/* 规则行（ai.html .row 同配方的凹陷 well） */
+.row{
+  display:flex;align-items:flex-start;gap:var(--md-sys-space100);
+  padding:var(--md-sys-space150);
+  background:var(--md-sys-color-surface-container-low);
+  border:1px solid var(--md-sys-color-outline-variant);
+  border-radius:var(--md-sys-shape-corner-small);
+}
+.row.off{opacity:calc(1 - var(--md-sys-state-disabled-opacity))} /* 停用整行灰显（登记保留，稿 §4.1） */
+.rowcol{min-width:0;flex:1;display:flex;flex-direction:column;gap:var(--md-sys-space25)}
+.rowhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--md-sys-space75) var(--md-sys-space100)}
+.idchip{
+  flex:none;padding:1px var(--md-sys-space100);border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container);
+  font-variant-numeric:tabular-nums;
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);
+}
+.spec,.dom{
+  overflow-wrap:anywhere;color:var(--md-sys-color-on-surface);
+  font-family:ui-monospace,"Roboto Mono","Noto Sans Mono",monospace;
+  font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
+}
+.note,.meta{
+  color:var(--md-sys-color-on-surface-variant);overflow-wrap:anywhere;
+  font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
+}
+.chips{display:flex;flex-wrap:wrap;gap:var(--md-sys-space50);margin-top:var(--md-sys-space25)}
+/* 逐端口状态灯 chip：ok=primary 灯 / 失败=error 灯 + 服务端中文原文逐字（适配申报 D1） */
+.pchip{
+  display:inline-flex;align-items:center;gap:var(--md-sys-space50);
+  padding:1px var(--md-sys-space100);border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-surface-container-highest);color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+  overflow-wrap:anywhere;
+}
+.pchip .dot{width:8px;height:8px;flex:none;border-radius:var(--md-sys-shape-corner-full);background:var(--md-sys-color-primary)}
+.pchip.bad{background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container)}
+.pchip.bad .dot{background:var(--md-sys-color-error)}
+/* 只读徽标：auth（无/登录门/未识别原样）与联动（未入库/空闲） */
+.badge{
+  flex:none;padding:1px var(--md-sys-space100);border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container);
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);overflow-wrap:anywhere;
+}
+.badge.gate{background:var(--md-sys-color-primary-container);color:var(--md-sys-color-on-primary-container)}
+.badge.warn{background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container)}
+.badge.idle{background:var(--md-sys-color-surface-container-highest);color:var(--md-sys-color-on-surface-variant)}
+.empty{
+  padding:var(--md-sys-space250) var(--md-sys-space200);text-align:center;
+  color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
+  border:1px dashed var(--md-sys-color-outline-variant);border-radius:var(--md-sys-shape-corner-small);
+}
+.acts{flex:none;display:flex;flex-direction:column;align-items:stretch;gap:var(--md-sys-space25)}
+
+/* M3 开关（行内启停）：aria-checked 驱动滑块；disabled=置灰（解析失败/在途） */
+.sw{
+  position:relative;flex:none;width:44px;height:24px;padding:0;box-sizing:border-box;
+  border:2px solid var(--md-sys-color-outline);cursor:pointer;touch-action:manipulation;
+  background:var(--md-sys-color-surface-container-highest);
+  border-radius:var(--md-sys-shape-corner-full);
+  transition:background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+             border-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.sw::before{
+  content:"";position:absolute;left:2px;top:50%;width:12px;height:12px;transform:translateY(-50%);
+  border-radius:var(--md-sys-shape-corner-full);background:var(--md-sys-color-outline);
+  transition:transform var(--md-sys-motion-duration-medium1) var(--md-sys-motion-easing-standard),
+             background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.sw[aria-checked="true"]{background:var(--md-sys-color-primary);border-color:var(--md-sys-color-primary)}
+.sw[aria-checked="true"]::before{transform:translateY(-50%) translateX(22px);background:var(--md-sys-color-on-primary)}
+.sw:focus-visible{outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);outline-offset:var(--md-sys-state-focus-outer-offset)}
+.sw:disabled{opacity:var(--md-sys-state-disabled-opacity);cursor:default}
+
+/* 表单（ai.html ⑤ filled 文本框/select 同法：container-highest + 浮动标签 + 活动指示条） */
+.form{display:flex;flex-direction:column;gap:var(--md-sys-space100);margin-top:var(--md-sys-space100)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:var(--md-sys-space100)}
+@media (max-width:420px){.grid2{grid-template-columns:1fr}}
+.fld{position:relative}
+.fld input,.fld select{
+  width:100%;height:56px;padding:23px var(--md-sys-space200) 9px;
+  font-family:inherit;
+  font-size:var(--md-sys-typescale-body-large-size);
+  line-height:var(--md-sys-typescale-body-large-line-height);
+  color:var(--md-sys-color-on-surface);
+  background:var(--md-sys-color-surface-container-highest);
+  border:none;border-bottom:1px solid var(--md-sys-color-outline);
+  border-radius:var(--md-sys-shape-corner-extra-small) var(--md-sys-shape-corner-extra-small) 0 0;
+  outline:none;caret-color:var(--md-sys-color-primary);
+}
+.fld select{appearance:none;-webkit-appearance:none;cursor:pointer;padding-right:var(--md-sys-space400)}
+.fld.sel::before{
+  content:"";position:absolute;right:var(--md-sys-space175);bottom:23px;
+  border:5px solid transparent;border-top-color:var(--md-sys-color-on-surface-variant);pointer-events:none;
+}
+.fld input::placeholder{color:transparent}
+.fld input:hover,.fld select:hover{border-bottom-color:var(--md-sys-color-on-surface)}
+.fld label{
+  position:absolute;left:var(--md-sys-space200);top:50%;transform:translateY(-50%);
+  transform-origin:left center;pointer-events:none;color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-body-large-size);
+  line-height:var(--md-sys-typescale-body-large-line-height);
+  transition:transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+             color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.fld input:focus+label,
+.fld input:not(:placeholder-shown)+label{
+  transform:translateY(-14px) scale(.75);
+  font-weight:var(--md-sys-typescale-label-small-weight);
+  letter-spacing:var(--md-sys-typescale-label-small-tracking);
+}
+.fld.sel{display:flex;flex-direction:column;align-items:stretch;gap:var(--md-sys-space25)}
+.fld.sel label{ /* select：静态小标签居字段上方（filled select 惯用法） */
+  position:static;transform:none;margin-left:var(--md-sys-space150);
+  font-size:var(--md-sys-typescale-label-small-size);
+  line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);
+  letter-spacing:var(--md-sys-typescale-label-small-tracking);
+}
+.fld.sel select{height:52px;padding:0 var(--md-sys-space400) 0 var(--md-sys-space150)}
+.fld.sel:focus-within>label{color:var(--md-sys-color-primary)}
+.fld input:focus+label{color:var(--md-sys-color-primary)}
+.fld::after{ /* 活动指示条 */
+  content:"";position:absolute;left:0;right:0;bottom:0;height:2px;
+  background:var(--md-sys-color-primary);border-radius:2px 2px 0 0;
+  transform:scaleX(0);transition:transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.fld:focus-within::after{transform:scaleX(1)}
+
+/* M3 按钮：filled 主按钮 + 紧凑文本按钮（::after 状态层 = on-* 透明度阶梯） */
+.btn{
+  position:relative;display:inline-flex;align-items:center;justify-content:center;gap:var(--md-sys-space100);
+  height:40px;padding:0 var(--md-sys-space300);border:none;cursor:pointer;isolation:isolate;
+  border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);
+  font-family:inherit;
+  font-size:var(--md-sys-typescale-label-large-size);
+  line-height:var(--md-sys-typescale-label-large-line-height);
+  font-weight:var(--md-sys-typescale-label-large-weight);
+  touch-action:manipulation;
+  box-shadow:0 var(--md-sys-elevation-level1) 2px color-mix(in srgb,var(--md-sys-color-shadow) 30%,transparent);
+  transition:box-shadow var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.btn::after,.tbtn::after{
+  content:"";position:absolute;inset:0;border-radius:inherit;background:transparent;pointer-events:none;
+  transition:background-color var(--md-sys-motion-duration-short2) var(--md-sys-motion-easing-standard);
+}
+.btn:hover:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-primary) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+.btn:active:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-primary) calc(var(--md-sys-state-pressed-opacity) * 100%),transparent)}
+.btn:focus-visible{outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);outline-offset:var(--md-sys-state-focus-outer-offset)}
+.btn:disabled{opacity:var(--md-sys-state-disabled-opacity);cursor:default;box-shadow:none}
+.btn:disabled::after{background:color-mix(in srgb,var(--md-sys-color-on-surface) calc(var(--md-sys-state-disabled-layer-opacity) * 100%),transparent)}
+.tbtn{
+  position:relative;display:inline-flex;align-items:center;justify-content:center;gap:var(--md-sys-space50);
+  height:32px;padding:0 var(--md-sys-space150);border:none;cursor:pointer;isolation:isolate;
+  border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container);
+  font-family:inherit;font-size:var(--md-sys-typescale-label-small-size);
+  line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);touch-action:manipulation;
+}
+.tbtn:hover:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-secondary-container) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+.tbtn:active:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-on-secondary-container) calc(var(--md-sys-state-pressed-opacity) * 100%),transparent)}
+.tbtn:focus-visible{outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);outline-offset:var(--md-sys-state-focus-outer-offset)}
+.tbtn:disabled{opacity:var(--md-sys-state-disabled-opacity);cursor:default}
+.tbtn.danger{background:transparent;color:var(--md-sys-color-error);border:1px solid var(--md-sys-color-outline)}
+.tbtn.danger:hover:not(:disabled)::after,.tbtn.danger:active:not(:disabled)::after{background:color-mix(in srgb,var(--md-sys-color-error) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+
+/* DSL 语法帮助块（稿 §7 逐字内嵌） */
+.help{
+  display:flex;flex-direction:column;gap:var(--md-sys-space100);
+  padding:var(--md-sys-space250);
+  background:var(--md-sys-color-surface-container-low);
+  border:1px solid var(--md-sys-color-outline-variant);
+  border-radius:var(--md-sys-shape-corner-large);
+}
+.help h2{
+  color:var(--md-sys-color-on-surface);
+  font-size:var(--md-sys-typescale-body-large-size);
+  line-height:var(--md-sys-typescale-body-large-line-height);
+  font-weight:var(--md-sys-typescale-label-large-weight);
+}
+.help pre{
+  white-space:pre-wrap;overflow-wrap:anywhere;
+  font-family:ui-monospace,"Roboto Mono","Noto Sans Mono",monospace;
+  color:var(--md-sys-color-on-surface-variant);
+  font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
+}
+
+/* Snackbar（M3：extra-small 圆角 + elevation-3；成功=container-highest tonal、错误=error-container） */
+.snackbar{
+  position:fixed;left:50%;bottom:calc(var(--md-sys-space200) + env(safe-area-inset-bottom));z-index:40;
+  transform:translate(-50%,16px);opacity:0;pointer-events:none;
+  width:max-content;max-width:min(560px,calc(100vw - var(--md-sys-space400)));
+  padding:var(--md-sys-space150) var(--md-sys-space200);
+  background:var(--md-sys-color-surface-container-highest);color:var(--md-sys-color-on-surface);
+  border-radius:var(--md-sys-shape-corner-extra-small);
+  box-shadow:
+    0 var(--md-sys-elevation-level3) 6px color-mix(in srgb,var(--md-sys-color-shadow) 30%,transparent),
+    0 1px 3px 1px color-mix(in srgb,var(--md-sys-color-shadow) 15%,transparent);
+  font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
+  transition:transform var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized-decelerate),
+             opacity var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized-decelerate);
+}
+.snackbar.on{transform:translate(-50%,0);opacity:1}
+.snackbar.err{background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container)}
+
 @media (prefers-reduced-motion:reduce){*{animation:none;transition:none}}
 </style>
 </head>
@@ -208,36 +452,486 @@ footer{
     <span data-idcard="version"></span>
     <span data-idcard="identity"></span>
   </p>
-  <nav aria-label="页头互链"></nav>
+  <nav aria-label="页头互链">
+    <a class="chip" href="/dashboard/ai.html">AI 中继</a>
+    <button class="chip" id="logout" type="button">退出登录</button>
+  </nav>
 </header>
 
 <main>
+  <!-- 会话过期（任一 fetch 收 401 JSON）：停全部轮询 + 常驻横幅 + 登录链（ai.html:604 先例形） -->
+  <p class="notice" id="authBan" role="alert" hidden>
+    <svg class="ic" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.2"/><path d="M9 5.6v4.6"/><circle cx="9" cy="12.9" r=".4" fill="currentColor"/></svg>
+    <span>会话已过期，请<a href="/login?next=/dashboard/net.html">重新登录</a>后刷新本页继续操作。</span>
+  </p>
+
   <section data-region="forward" aria-live="polite">
     <h2>端口转发</h2>
     <div class="region-body" data-region-body="forward"></div>
     <p class="unavailable" data-unavailable="forward" hidden>暂不可用</p>
+    <form class="form" id="fwForm" novalidate>
+      <div class="fld">
+        <input id="fwSpec" placeholder=" " autocomplete="off" spellcheck="false"
+               autocapitalize="none" autocorrect="off" maxlength="512">
+        <label for="fwSpec">转发 DSL（必填，语法见下方「DSL 语法」）</label>
+      </div>
+      <div class="grid2">
+        <div class="fld">
+          <input id="fwNote" placeholder=" " autocomplete="off" spellcheck="false" maxlength="256">
+          <label for="fwNote">备注（可选）</label>
+        </div>
+        <div class="fld sel">
+          <label for="fwInit">初始状态（停用=添加后自动停用，两步生效）</label>
+          <select id="fwInit"><option value="on" selected>启用</option><option value="off">停用</option></select>
+        </div>
+      </div>
+      <div><button class="btn" type="submit" id="fwBtn">添加转发</button></div>
+    </form>
   </section>
 
   <section data-region="proxy" aria-live="polite">
     <h2>HTTPS 域名反代</h2>
     <div class="region-body" data-region-body="proxy"></div>
     <p class="unavailable" data-unavailable="proxy" hidden>暂不可用</p>
+    <form class="form" id="pxForm" novalidate>
+      <div class="fld">
+        <input id="pxSpec" placeholder=" " autocomplete="off" spellcheck="false"
+               autocapitalize="none" autocorrect="off" maxlength="512">
+        <label for="pxSpec">反代 DSL（必填，段名:内部端口:对外端口；语法见下方「DSL 语法」）</label>
+      </div>
+      <div class="fld">
+        <input id="pxNote" placeholder=" " autocomplete="off" spellcheck="false" maxlength="256">
+        <label for="pxNote">备注（可选）</label>
+      </div>
+      <div class="grid2">
+        <div class="fld sel">
+          <label for="pxAuth">认证方式（缺省「无」，恒显式提交）</label>
+          <select id="pxAuth"><option value="none" selected>无</option><option value="portal">登录门</option></select>
+        </div>
+        <div class="fld sel">
+          <label for="pxInit">初始状态（停用=添加后自动停用，两步生效）</label>
+          <select id="pxInit"><option value="on" selected>启用</option><option value="off">停用</option></select>
+        </div>
+      </div>
+      <div><button class="btn" type="submit" id="pxBtn">添加反代</button></div>
+    </form>
   </section>
 
   <section data-region="domains" aria-live="polite">
     <h2>域名证书库</h2>
     <div class="region-body" data-region-body="domains"></div>
     <p class="unavailable" data-unavailable="domains" hidden>暂不可用</p>
+    <form class="form" id="dmForm" novalidate>
+      <div class="fld">
+        <input id="dmInput" placeholder=" " autocomplete="off" spellcheck="false"
+               autocapitalize="none" autocorrect="off" maxlength="253">
+        <label for="dmInput">域名（单一主机名，如 nas.example.internal）</label>
+      </div>
+      <div><button class="btn" type="submit" id="dmBtn">登记域名</button></div>
+    </form>
   </section>
+
+  <!-- DSL 语法帮助（设计稿 v2 §7 逐字内嵌；A/B 区新增表单均引用本块） -->
+  <aside class="help" id="dsl">
+    <h2>DSL 语法</h2>
+    <pre>A 区（转发）：  ip,[对外端口表] =&gt; 绑定形态,[内部端口表]
+  例：192.168.1.9,[8080,8081] =&gt; localhost,[9080,9081]
+  例：192.168.1.9,[8080-8082] =&gt; 0.0.0.0,[90]     （a-b 闭区段 / a..b 开区段）
+  例：[fe80::1],[443] =&gt; localhost,[8443]          （v6 加括号）
+  内部表可整体端口或个别条目覆盖目标（如 10.0.0.2:9080）。
+B 区（反代）：  段名:内部端口:对外端口（后两个冒号切分）
+  例：192.168.1.9:80:8443   （后端 80 → 本机 HTTPS 8443）
+  例：*:443:8443            （* = 默认 IPv4 段）
+  对外端口 &lt;1024 将被拒（无 root 环境）。
+C 区（域名）：  单一主机名。</pre>
+  </aside>
 </main>
 
 <footer>请经本控制台或 API 修改规则；手改配置文件需重启生效。</footer>
 
+<div class="snackbar" id="snackbar" role="status" aria-live="polite"></div>
+<noscript><p class="empty">本页需要 JavaScript（三源 2 秒轮询与全部写操作）。</p></noscript>
+
 <script>
-// 三区交互（轮询/渲染/表单/浮条/401 横幅）属 Todo 2；本页当前为空脚本骨架，
-// 加载零 console error。
+// 三区交互（Todo 2）：三源独立 2s 轮询 + 渲染 + 表单/开关/删除 + 浮条 + 401 横幅。
+// 纪律：实况=服务端唯一真相，任何写后整表重读（无乐观局部更新）；动态值仅
+// textContent 入 DOM；fetch 不设 Accept（会话过期走 401 JSON 通道）。
 (function () {
   "use strict";
+
+  /* ---------- DOM 助手（XSS 纪律：用户/服务端数据一律 textContent/createElement） ---------- */
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+
+  /* ---------- 浮条（错误=error-container；服务端中文壳逐字，缺壳退状态码） ---------- */
+  var sb = $("snackbar"), sbTimer = 0;
+  function toast(msg, isErr) {
+    sb.replaceChildren(el("span", null, msg));
+    sb.classList.toggle("err", !!isErr);
+    sb.classList.remove("on");
+    void sb.offsetWidth; /* 重排以重放入场 */
+    sb.classList.add("on");
+    clearTimeout(sbTimer);
+    sbTimer = setTimeout(function () { sb.classList.remove("on"); }, isErr ? 6000 : 3200);
+  }
+
+  /* ---------- 全局态 ---------- */
+  var authExpired = false, timers = [];
+  var inflight = false;   /* 写在途：渲染出的开关/按钮置为禁用（防双击），完成后整表重读恢复真相 */
+  var polling = {};       /* 各轮询在途标记（防同区叠请求） */
+  var lastForward = [], lastProxy = [], lastDomains = [];
+  var proxyKnown = false, domainsKnown = false; /* 联动数据未就位不出徽标（防伪「未入库」/伪「空闲」） */
+  var bodies = {
+    forward: document.querySelector('[data-region-body="forward"]'),
+    proxy: document.querySelector('[data-region-body="proxy"]'),
+    domains: document.querySelector('[data-region-body="domains"]')
+  };
+  var unavails = {
+    forward: document.querySelector('[data-unavailable="forward"]'),
+    proxy: document.querySelector('[data-unavailable="proxy"]'),
+    domains: document.querySelector('[data-unavailable="domains"]')
+  };
+  function markAuthExpired() {
+    if (authExpired) return;
+    authExpired = true;
+    for (var i = 0; i < timers.length; i++) clearInterval(timers[i]);
+    $("authBan").hidden = false; /* 常驻横幅 + 停全部轮询 + 登录链 */
+  }
+  function setUnavailable(name, bad) {
+    unavails[name].hidden = !bad;
+    bodies[name].hidden = bad;   /* 降级时列表让位占位；轮询继续静默重试 */
+  }
+
+  /* ---------- 读面：独立 2s 轮询（no-store；无 Accept；401=横幅接管） ---------- */
+  function pollFetch(path, region, onOk) {
+    if (authExpired || document.hidden || polling[path]) return;
+    polling[path] = true;
+    fetch(path, { cache: "no-store", credentials: "same-origin" }).then(function (r) {
+      if (r.status === 401) { markAuthExpired(); return null; }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (d) {
+      if (d === null) return;    /* 401 路径 */
+      onOk(d);
+      setUnavailable(region, false);
+    }, function () {
+      setUnavailable(region, true);
+    }).then(function () { polling[path] = false; });
+  }
+  function loadForward() {
+    pollFetch("/forward", "forward", function (list) {
+      lastForward = Array.isArray(list) ? list : [];
+      renderForward();
+    });
+  }
+  function loadProxy() {
+    pollFetch("/proxy", "proxy", function (list) {
+      lastProxy = Array.isArray(list) ? list : [];
+      proxyKnown = true;
+      renderProxy();
+      renderDomains();           /* 「空闲」标注依赖规则段名集 → 随规则刷新重标 */
+    });
+  }
+  function loadDomains() {
+    pollFetch("/proxy/domains", "domains", function (list) {
+      lastDomains = Array.isArray(list) ? list : [];
+      domainsKnown = true;
+      renderProxy();             /* 「未入库」标注依赖域名库集 */
+      renderDomains();
+    });
+  }
+  function rereadAll() { loadForward(); loadProxy(); loadDomains(); }
+
+  /* ---------- 写面：2xx=成功→整表重读；非 2xx {"error"} 逐字浮条（缺壳「请求失败 <status>」）→重读 ---------- */
+  function post(path, body) {
+    return fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().catch(function () { return null; }).then(function (j) {
+        return { status: r.status, json: j };
+      });
+    }, function () { return null; }); /* 网络异常 → null（浮条后仍重读） */
+  }
+  function settle(res, okMsg) {  /* 单步判定：true=2xx；401=横幅不刷屏 */
+    if (res === null) { toast("网络异常，请重试", true); return false; }
+    if (res.status === 401) { markAuthExpired(); return false; }
+    if (res.status >= 200 && res.status < 300) {
+      if (okMsg) toast(okMsg, false);
+      return true;
+    }
+    var e = res.json && res.json.error;
+    toast((typeof e === "string" && e) ? e : ("请求失败 " + res.status), true);
+    return false;
+  }
+  function write(path, body, okMsg) {
+    inflight = true;
+    return post(path, body).then(function (res) {
+      var ok = settle(res, okMsg);
+      inflight = false;
+      if (!res || res.status !== 401) rereadAll();
+      return ok;
+    });
+  }
+  /* 初始停用两步（E2）：add → toggle(false)；第二步失败=浮条+重读实况，不乐观回滚 */
+  function addRule(addPath, togglePath, body, wantEnabled, okMsg) {
+    inflight = true;
+    return post(addPath, body).then(function (res) {
+      if (res && res.status === 401) { inflight = false; markAuthExpired(); return false; }
+      if (!res || res.status < 200 || res.status >= 300) {
+        settle(res, null);
+        inflight = false;
+        rereadAll();
+        return false;
+      }
+      var id = res.json && res.json.id;
+      if (!wantEnabled && typeof id === "number") {
+        return post(togglePath, { id: id, enabled: false }).then(function (t) {
+          settle(t, okMsg);
+          inflight = false;
+          if (!t || t.status !== 401) rereadAll();
+          return !!(t && t.status >= 200 && t.status < 300);
+        });
+      }
+      toast(okMsg, false);
+      inflight = false;
+      rereadAll();
+      return true;
+    });
+  }
+
+  /* ---------- 联动计算：B 区 spec 段名（后两个冒号切分前的 host 段）↔ C 区域名集 ---------- */
+  function segmentOf(spec) {
+    var s = String(spec == null ? "" : spec);
+    var i2 = s.lastIndexOf(":");
+    if (i2 < 0) return s;
+    var i1 = s.lastIndexOf(":", i2 - 1);
+    return i1 < 0 ? s : s.slice(0, i1);
+  }
+  function domainInList(dom) {
+    for (var i = 0; i < lastDomains.length; i++) {
+      if (String(lastDomains[i]) === dom) return true;
+    }
+    return false;
+  }
+  function proxyUsesDomain(dom) {
+    for (var i = 0; i < lastProxy.length; i++) {
+      if (segmentOf((lastProxy[i] || {}).spec).toLowerCase() === String(dom)) return true;
+    }
+    return false;
+  }
+
+  /* ---------- 行控件 ---------- */
+  function switchBtn(togglePath, id, enabled, greyed, greyWhy) {
+    var b = el("button", "sw");
+    b.type = "button";
+    b.setAttribute("role", "switch");
+    b.setAttribute("aria-checked", enabled ? "true" : "false");
+    var label = (enabled ? "停用" : "启用") + "规则 #" + String(id);
+    b.setAttribute("aria-label", label);
+    b.title = greyed ? String(greyWhy) : label;
+    b.disabled = !!greyed || inflight;
+    b.addEventListener("click", function () {
+      b.disabled = true; /* 在途即锁；完成后整表重读回真相 */
+      write(togglePath, { id: id, enabled: !enabled }, null);
+    });
+    return b;
+  }
+  function delBtn(path, body, okMsg) {
+    var b = el("button", "tbtn danger", "删除");
+    b.type = "button";
+    b.disabled = inflight;
+    b.addEventListener("click", function () {
+      b.disabled = true;
+      write(path, body, okMsg);
+    });
+    return b;
+  }
+
+  /* ---------- A 区渲染：id + spec + note（空则省）+ 逐端口灯（原文逐字）+ 开关/删除 ---------- */
+  function renderForward() {
+    var box = bodies.forward;
+    box.replaceChildren();
+    if (!lastForward.length) {
+      box.appendChild(el("p", "empty", "暂无转发规则——用下方表单添加第一条。"));
+      return;
+    }
+    for (var i = 0; i < lastForward.length; i++) {
+      var r = lastForward[i] || {};
+      var id = r.id;
+      var row = el("div", "row" + (r.enabled ? "" : " off"));
+      var col = el("div", "rowcol"), head = el("div", "rowhead");
+      head.appendChild(el("span", "idchip", "#" + String(id)));
+      head.appendChild(el("span", "spec", String(r.spec == null ? "" : r.spec)));
+      col.appendChild(head);
+      if (r.note) col.appendChild(el("div", "note", String(r.note)));
+      var chips = el("div", "chips");
+      var ports = Array.isArray(r.ports) ? r.ports : [];
+      for (var j = 0; j < ports.length; j++) {
+        var p = ports[j] || {};
+        var good = !!p.ok;
+        var chip = el("span", "pchip" + (good ? "" : " bad"));
+        chip.appendChild(el("span", "dot"));
+        var txt = "监听 " + String(p.listen) + " → " + String(p.target == null ? "" : p.target) +
+          " · " + String(p.bind == null ? "" : p.bind);
+        if (!good) txt += " · " + String(p.error == null ? "" : p.error);
+        chip.appendChild(el("span", null, txt));
+        chips.appendChild(chip);
+      }
+      col.appendChild(chips);
+      var acts = el("div", "acts");
+      acts.appendChild(switchBtn("/forward/toggle", id, !!r.enabled, false, ""));
+      acts.appendChild(delBtn("/forward/remove", { id: id }, "已删除转发规则 #" + String(id)));
+      row.appendChild(col); row.appendChild(acts);
+      box.appendChild(row);
+    }
+  }
+
+  /* ---------- B 区渲染：auth 只读徽标（未识别值原样）+ 未入库联动 + ports[0] 实况 ---------- */
+  function authBadge(auth) {
+    if (auth === "none") return el("span", "badge", "无");
+    if (auth === "portal") return el("span", "badge gate", "登录门");
+    return el("span", "badge", String(auth == null ? "" : auth)); /* 防御分支：原样不崩 */
+  }
+  function renderProxy() {
+    var box = bodies.proxy;
+    box.replaceChildren();
+    if (!lastProxy.length) {
+      box.appendChild(el("p", "empty", "暂无反代规则——用下方表单添加第一条。"));
+      return;
+    }
+    for (var i = 0; i < lastProxy.length; i++) {
+      var r = lastProxy[i] || {};
+      var id = r.id;
+      var row = el("div", "row" + (r.enabled ? "" : " off"));
+      var col = el("div", "rowcol"), head = el("div", "rowhead");
+      head.appendChild(el("span", "idchip", "#" + String(id)));
+      head.appendChild(el("span", "spec", String(r.spec == null ? "" : r.spec)));
+      col.appendChild(head);
+      var chips = el("div", "chips");
+      chips.appendChild(authBadge(r.auth));
+      if (domainsKnown && !domainInList(segmentOf(r.spec).toLowerCase())) {
+        chips.appendChild(el("span", "badge warn", "未入库")); /* 规则引用但库无 → 补登记或清理 */
+      }
+      var p0 = (Array.isArray(r.ports) && r.ports[0]) ? r.ports[0] : null;
+      var listen = p0 ? Math.floor(Number(p0.listen)) || 0 : 0;
+      var good = !!(p0 && p0.ok);
+      var chip = el("span", "pchip" + (good ? "" : " bad"));
+      chip.appendChild(el("span", "dot"));
+      var err = p0 && p0.error != null ? String(p0.error) : "";
+      var txt = listen === 0 ? "未监听" : "监听 " + String(listen);
+      if (!good && err) txt += " · " + err; /* 中文原因逐字：spec 解析失败/已禁用/监听未启动 */
+      chip.appendChild(el("span", null, txt));
+      chips.appendChild(chip);
+      col.appendChild(chips);
+      col.appendChild(el("div", "meta", "回源 " + String(r.target == null ? "" : r.target)));
+      if (r.note) col.appendChild(el("div", "note", String(r.note)));
+      var broken = !(listen > 0); /* 解析失败态：开关置灰（稿 §5.1） */
+      if (broken) col.appendChild(el("div", "meta", "解析失败——先修正规则（编辑=删除重加）。"));
+      var acts = el("div", "acts");
+      acts.appendChild(switchBtn("/proxy/toggle", id, !!r.enabled, broken, "解析失败——先修正规则"));
+      acts.appendChild(delBtn("/proxy/remove", { id: id }, "已删除反代规则 #" + String(id)));
+      row.appendChild(col); row.appendChild(acts);
+      box.appendChild(row);
+    }
+  }
+
+  /* ---------- C 区渲染：域名单行 + 空闲联动 + 删除 ---------- */
+  function renderDomains() {
+    var box = bodies.domains;
+    box.replaceChildren();
+    if (!lastDomains.length) {
+      box.appendChild(el("p", "empty", "暂无在管域名——登记后域名反代可签发证书。"));
+      return;
+    }
+    for (var i = 0; i < lastDomains.length; i++) {
+      var d = String(lastDomains[i]);
+      var row = el("div", "row"), col = el("div", "rowcol"), head = el("div", "rowhead");
+      head.appendChild(el("span", "dom", d));
+      if (proxyKnown && !proxyUsesDomain(d)) head.appendChild(el("span", "badge idle", "空闲"));
+      col.appendChild(head);
+      var acts = el("div", "acts");
+      acts.appendChild(delBtn("/proxy/domain/remove", { domain: d }, "已移除域名 " + d));
+      row.appendChild(col); row.appendChild(acts);
+      box.appendChild(row);
+    }
+  }
+
+  /* ---------- 新增表单（页面零自研校验；反馈全走服务端中文壳浮条） ---------- */
+  $("fwForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var btn = $("fwBtn");
+    if (btn.disabled) return;
+    var body = { spec: $("fwSpec").value.trim() }; /* 转发面 auth 整体省略（E3/D4） */
+    var note = $("fwNote").value;
+    if (note) body.note = note;
+    btn.disabled = true;
+    addRule("/forward/add", "/forward/toggle", body, $("fwInit").value === "on", "已添加转发规则").then(function (ok) {
+      btn.disabled = false;
+      if (ok) $("fwForm").reset();
+    });
+  });
+  $("pxForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var btn = $("pxBtn");
+    if (btn.disabled) return;
+    /* 恒显式三字段；auth 恒显式提交、缺省「无」=none（E3） */
+    var body = { spec: $("pxSpec").value.trim(), auth: $("pxAuth").value, note: $("pxNote").value };
+    btn.disabled = true;
+    addRule("/proxy/add", "/proxy/toggle", body, $("pxInit").value === "on", "已添加反代规则").then(function (ok) {
+      btn.disabled = false;
+      if (ok) $("pxForm").reset();
+    });
+  });
+  $("dmForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var btn = $("dmBtn");
+    if (btn.disabled) return;
+    var d = $("dmInput").value.trim();
+    btn.disabled = true;
+    write("/proxy/domain/add", { domain: d }, "已登记域名 " + d).then(function (ok) {
+      btn.disabled = false;
+      if (ok) $("dmForm").reset();
+    });
+  });
+
+  /* ---------- 退出登录（ai.html 无既有先例；按钉死形态 POST /logout → /login） ---------- */
+  $("logout").addEventListener("click", function () {
+    var b = this;
+    b.disabled = true;
+    fetch("/logout", { method: "POST", credentials: "same-origin" }).then(function () {
+      location.href = "/login";
+    }, function () { location.href = "/login"; });
+  });
+
+  /* ---------- 页头名片：GET /id 一次性填充三个 data-idcard 锚 ---------- */
+  fetch("/id", { credentials: "same-origin" }).then(function (r) {
+    if (r.status === 401) { markAuthExpired(); return null; }
+    if (!r.ok) return null;
+    return r.json();
+  }).then(function (w) {
+    if (!w || typeof w !== "object") return;
+    var slots = document.querySelectorAll("[data-idcard]");
+    for (var i = 0; i < slots.length; i++) {
+      var key = slots[i].getAttribute("data-idcard");
+      slots[i].textContent = String(w[key] == null ? "—" : w[key]);
+    }
+  });
+
+  /* ---------- 装配：三区首轮即读 + 各自 2s 独立轮询（后台页暂停省电；401 全停） ---------- */
+  rereadAll();
+  timers.push(
+    setInterval(loadForward, 2000),
+    setInterval(loadProxy, 2000),
+    setInterval(loadDomains, 2000)
+  );
 })();
 </script>
 </body>
