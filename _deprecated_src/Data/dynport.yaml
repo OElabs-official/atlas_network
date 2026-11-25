@@ -1,0 +1,8 @@
+dyn_forwards:
+  - device_name: "Atlas-Node-B"
+    service_info: "Main Web Interface"
+    listen_port: 9001  # 访问本地 9001 等于访问 Node-B 的 Web
+
+  - device_name: "Atlas-Node-C"
+    service_info: "SSH"
+    listen_port: 9002

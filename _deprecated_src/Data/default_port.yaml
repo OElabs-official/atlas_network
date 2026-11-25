@@ -1,0 +1,17 @@
+# 自动转发列表
+forwards:
+  - listen_port: 18082
+    target: "[::1]:8082"
+    mode: direct
+    description: "opencode"
+
+  - listen_port: 13671
+    target: "0.0.0.0:13670"
+    mode: direct
+    description: "miniserve"
+
+  # 预留示例（当前程序会跳过或报错，取决于逻辑处理）
+  # - listen_port: 443
+  #   target: "127.0.0.1:8080"
+  #   mode: pingora
+  #   description: "HTTPS Termination"

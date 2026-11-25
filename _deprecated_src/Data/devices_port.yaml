@@ -1,0 +1,12 @@
+# Atlas-Network Node Configuration
+node_name: "S25U"
+
+services:
+- port: 8080
+  info: "CodeServer Archlinux"
+- port: 8081
+  info: "CodeServer Termux"
+- port: 18082
+  info: "OpenCode Archlinux"
+- port: 13670
+  info: “Miniserve”
