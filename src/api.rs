@@ -38,10 +38,13 @@
 //! | `/v1/models`              | GET    | 无请求体 → 200 `{"object":"list","data":[..]}`（routes 键合成，不转发） |
 //! | `/dashboard/ai.html`      | GET    | 无请求体 → 200 内嵌 AI 仪表板页（`resources/ai.html` include_str!；`text/html` + no-store；受 cookie 门管辖不豁免） |
 //! | `/dashboard/net.html`     | GET    | 无请求体 → 200 内嵌网络控制台页（`resources/net.html` include_str!；`text/html` + no-store；受 cookie 门管辖不豁免） |
+//! | `/dashboard/fonts/maple-mono-regular.woff2` | GET | 无请求体 → 200 内嵌字体（`resources/fonts/maple_mono/maple-mono-regular.woff2` include_bytes!；`font/woff2` + `Cache-Control: public, max-age=31536000, immutable`；**门控 allowlist 豁免**，未登录亦可取——登录页需要） |
+//! | `/dashboard/fonts/maple-mono-medium.woff2`  | GET | 同上（medium 字重，`maple-mono-medium.woff2`；门控豁免同） |
 //! | `/v1/{_tail}*` ★          | ANY    | catch-all：以上未命中的 /v1 任意路径 → 404 OpenAI 中文壳 |
 //!
 //! **认证门控**（auth.json `auth.enabled=true` 且 `gate.api=true` 时生效）：
-//! main.rs 单一 `from_fn` 中间件对**本表除 `/login`、`/logout`、`/v1` 前缀外的
+//! main.rs 单一 `from_fn` 中间件对**本表除 allowlist（`/login`、`/logout`、
+//! `/v1` 前缀、`/dashboard/fonts` 前缀，判定函数 `auth::gate_allowlisted`）外的
 //! 全部路由**（含 `/`、`/id`、`/dashboard/ai.html`、`/dashboard/net.html`）做 cookie 会话校验——未认证 HTML GET
 //! （`Accept: text/html`）→ 303 `/login?next=…`、其余 → 401
 //! `{"error":"unauthorized"}`；`/v1` 面豁免 cookie 门，改由
@@ -300,6 +303,16 @@ pub fn config_router(cfg: &mut web::ServiceConfig<AppState>) {
     // 挂的 cookie 门管辖，allowlist 之外不豁免）。
     cfg.route("/dashboard/ai.html", web::get().to(dashboard_ai));
     cfg.route("/dashboard/net.html", web::get().to(dashboard_net));
+    // 内嵌字体资产（woff2 二进制投递；`/dashboard/fonts` 前缀在门控 allowlist
+    // 豁免——登录页也要能渲染字体，见 `auth::gate_allowlisted`）。
+    cfg.route(
+        "/dashboard/fonts/maple-mono-regular.woff2",
+        web::get().to(font_maple_mono_regular),
+    );
+    cfg.route(
+        "/dashboard/fonts/maple-mono-medium.woff2",
+        web::get().to(font_maple_mono_medium),
+    );
     crate::openai_proxy::relay::config_unknown_tail(cfg);
 }
 
@@ -813,6 +826,38 @@ async fn dashboard_net(_req: web::HttpRequest) -> web::HttpResponse {
         .body(NET_DASHBOARD)
 }
 
+/// Maple Mono 字重集（编译期内嵌 woff2 二进制，单二进制哲学同
+/// [`dashboard_ai`]；登录页与两仪表板共用代码字体）。
+/// 缓存头取 `public, max-age=31536000, immutable`：字体子集内容随二进制版本变化
+/// 而 URL 不带版本参数，长 max-age + immutable 在「本地局域网工具 + 版本更新即
+/// 换二进制」的前提下可接受——代价是改版后老浏览器最长一年仍用旧字体（视觉回落、
+/// 非功能损坏），强刷即自愈，故不为字体引入版本查询参数。
+const MAPLE_MONO_REGULAR: &[u8] = include_bytes!("../resources/fonts/maple_mono/maple-mono-regular.woff2");
+const MAPLE_MONO_MEDIUM: &[u8] = include_bytes!("../resources/fonts/maple_mono/maple-mono-medium.woff2");
+
+/// 字体投递共用响应形（`font/woff2` + immutable 长缓存，理由见
+/// [`MAPLE_MONO_REGULAR`] 注释）。
+fn woff2(body: &'static [u8]) -> web::HttpResponse {
+    web::HttpResponse::Ok()
+        .header(header::CONTENT_TYPE, "font/woff2")
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(body)
+}
+
+/// GET `/dashboard/fonts/maple-mono-regular.woff2` — 功能：Maple Mono Regular
+/// 字体（内嵌二进制；在门控 allowlist 内，未登录亦 200，见模块头「认证门控」）。
+/// 请求：无请求体。响应：恒 200 `font/woff2` + immutable 长缓存头 + 字体全文。
+async fn font_maple_mono_regular(_req: web::HttpRequest) -> web::HttpResponse {
+    woff2(MAPLE_MONO_REGULAR)
+}
+
+/// GET `/dashboard/fonts/maple-mono-medium.woff2` — 功能：Maple Mono Medium
+/// 字体（内嵌二进制；门控豁免同 [`font_maple_mono_regular`]）。
+/// 请求：无请求体。响应：恒 200 `font/woff2` + immutable 长缓存头 + 字体全文。
+async fn font_maple_mono_medium(_req: web::HttpRequest) -> web::HttpResponse {
+    woff2(MAPLE_MONO_MEDIUM)
+}
+
 /// GET `/v1/models` — 功能：以 routes 键合成 OpenAI models 列表（本地合成，
 /// 不转发上游）。注册位必须在 catch-all 之上（防吞）。
 /// 请求：无请求体、无 query。
@@ -1298,6 +1343,37 @@ mod tests {
         (status, raw)
     }
 
+    /// 二进制探针（http_hdr 同形、返回原始字节不 lossy）：woff2 等非 UTF-8
+    /// 响应的逐字节恒等比对专用；GET、无请求体。
+    fn http_get_bytes(port: u16, path: &str) -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("连接 api");
+        s.set_read_timeout(Some(std::time::Duration::from_millis(2000)))
+            .expect("超时");
+        s.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .expect("发送");
+        let mut acc = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => acc.extend_from_slice(&buf[..n]),
+            }
+        }
+        let head = String::from_utf8_lossy(
+            &acc[..acc.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(acc.len())],
+        )
+        .into_owned();
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        (status, acc)
+    }
+
     /// 既有测试入口：openai 降级态（None = 控制面空形 200）。
     async fn serve(tag: &str, port: u16) -> (prelude::AppState, PathBuf, ntex::server::Server) {
         serve_full(tag, port, false, false).await
@@ -1341,7 +1417,8 @@ mod tests {
         PORTS.get_or_init(Default::default)
     }
 
-    /// main.rs `gate_fn` 同形中间件（allowlist 同三项，其余按合成配置过
+    /// main.rs `gate_fn` 同形中间件（allowlist 直调生产判定函数
+    /// `auth::gate_allowlisted`——与 gate_fn 共用单一真相源、零漂移；其余按合成配置过
     /// `gate_impl`）：门态 303÷401 走生产判定函数，仅配置来源不同。非门态端口
     /// 直通（等同 main.rs auth 未启用路径）。端口取自 Host  authority（http_hdr
     /// 发送 `Host: 127.0.0.1:<port>`）。
@@ -1364,7 +1441,7 @@ mod tests {
             return next.call(req).await;
         }
         let path = req.path();
-        if path == "/login" || path == "/logout" || path.starts_with("/v1") {
+        if crate::auth::gate_allowlisted(path) {
             return next.call(req).await;
         }
         let (http_req, payload, rstate) = req.into_parts();
@@ -2509,6 +2586,68 @@ mod tests {
         let (code, raw) = http(18733, "GET", "/id", None);
         assert_eq!(code, 401, "/id 门态不豁免须 401: {raw}");
         assert!(raw.contains("unauthorized"), "{raw}");
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_字体投递200与不可变缓存头与字节恒等() {
+        // 字体投递（镜像 ai/net 页面投递用例形）：200 + font/woff2 +
+        // immutable 长缓存 + 响应体逐字节 = 磁盘 woff2（include_bytes! 内嵌）。
+        let (_st, dir, handle) = serve("fonts", 18734).await;
+        for name in ["maple-mono-regular", "maple-mono-medium"] {
+            let path = format!(
+                "{}/resources/fonts/maple_mono/{name}.woff2",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let disk = std::fs::read(&path).expect("内嵌字体可读");
+            let (code, raw) = http_get_bytes(18734, &format!("/dashboard/fonts/{name}.woff2"));
+            assert_eq!(code, 200, "{name} → {code}");
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("响应须有头体分界");
+            let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
+            assert!(head.contains("content-type: font/woff2"), "{name}: {head}");
+            assert!(
+                head.contains("cache-control: public, max-age=31536000, immutable"),
+                "{name}: {head}"
+            );
+            assert!(
+                head.contains(&format!("content-length: {}", disk.len())),
+                "{name} body 字节数 = 资源文件: {head}"
+            );
+            assert_eq!(
+                &raw[sep + 4..],
+                disk.as_slice(),
+                "{name} 响应体 = include_bytes! 资源恒等"
+            );
+        }
+        handle.stop(true).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[ntex::test]
+    async fn 路由_字体门控豁免未登录亦可取() {
+        // 门控 allowlist 字体前缀（镜像 2067-2074 门态页面形态的反面）：门态下
+        // HTML Accept 的字体 GET 不被 303，直落处理者 200（登录页需字体）。
+        let (_st, dir, handle) = serve_gated("fonts_gate", 18735).await;
+        for name in ["maple-mono-regular", "maple-mono-medium"] {
+            let (code, raw) = http_hdr(
+                18735,
+                "GET",
+                &format!("/dashboard/fonts/{name}.woff2"),
+                None,
+                &[("Accept", "text/html,application/xhtml+xml")],
+            );
+            assert_eq!(code, 200, "{name} 门态豁免须 200: {raw}");
+            let head = raw.split("\r\n\r\n").next().unwrap_or_default().to_lowercase();
+            assert!(head.contains("content-type: font/woff2"), "{name}: {head}");
+            assert!(
+                !head.contains("location: /login"),
+                "{name} 不得被门打回登录: {head}"
+            );
+        }
         handle.stop(true).await;
         std::fs::remove_dir_all(&dir).ok();
     }

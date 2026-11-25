@@ -2,7 +2,7 @@
 <!-- Atlas NetWork 登录页（认证门户，随二进制 include_str! 内嵌；契约：
      fetch POST /login JSON {user,pass}：200/302 → location.assign(next||'/')；
      401 → 错误槽；503 → 设置口令引导；?expired → 会话过期提示（error-container
-     横幅，不抖动）。自包含单文件：无外部资源（无 CDN / 无 webfont）。
+     横幅，不抖动）。自包含单文件：零外链（无 CDN；Maple Mono 子集经同源 /dashboard/fonts/* 投递，非外链）。
      设计血统：APG 成员族 M3 令牌契约（atlas_prime dashboard.html 数值契约逐字
      沿用；login 卡片家族同 agentflow login.html）——暗色为基准表、亮色经
      prefers-color-scheme:light 覆盖，令牌名两主题整表不变。 -->
@@ -17,8 +17,10 @@
    ① M3 TOKEN 层 —— 与 prime dashboard.html 同一数值契约；两主题整表定义
    ============================================================ */
 :root{
-  /* 字体：系统栈（本页零 webfont；家族序参照 prime --d4-font / agentflow --e-font） */
-  --an-font:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;
+  /* 字体：规范栈（_std_general.md 0.2.1 §HTML设计规范：正文 NotoSans、代码 Maple Mono；
+     零外链；Maple Mono Latin 层由同源 woff2 提供（见下方 @font-face），其余依赖本机字体、未安装则向后回退） */
+  --an-font:"Noto Sans","Noto Sans SC","Noto Sans CJK SC","Noto Sans JP","Roboto Flex",Roboto,system-ui,-apple-system,"Segoe UI",Arial,"PingFang SC","Microsoft YaHei",sans-serif;
+  --an-mono:"Maple Mono","Maple Mono NF",Roboto Mono,ui-monospace,"SFMono-Regular",Consolas,monospace;
 
   --md-sys-shape-corner-none:0px;            --md-sys-shape-corner-extra-small:4px;
   --md-sys-shape-corner-small:8px;           --md-sys-shape-corner-medium:12px;
@@ -61,6 +63,10 @@
   --md-sys-typescale-label-small-size:13px;    --md-sys-typescale-label-small-line-height:18px;
   --md-sys-typescale-label-small-weight:500;   --md-sys-typescale-label-small-tracking:.1px;
 }
+
+/* Maple Mono 子集（Latin/标点/箭头/制表符，woff2 同源投递 /dashboard/fonts/*，路由属主 src/api.rs）；unicode-range 外字符（含 CJK）按 --an-* 栈向后回退 */
+@font-face{font-family:"Maple Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/dashboard/fonts/maple-mono-regular.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+2000-206F,U+2190-21FF,U+2212,U+25A0-25FF}
+@font-face{font-family:"Maple Mono";font-style:normal;font-weight:500;font-display:swap;src:url("/dashboard/fonts/maple-mono-medium.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+2000-206F,U+2190-21FF,U+2212,U+25A0-25FF}
 
 /* ===== 主题 A：暗色 —— 基准表（OS 未偏好亮色时生效；prime dark 同表） ===== */
 :root{
@@ -249,7 +255,7 @@ form{display:flex;flex-direction:column;gap:var(--md-sys-space150)}
   font-size:var(--md-sys-typescale-body-medium-size);line-height:var(--md-sys-typescale-body-medium-line-height);
 }
 .guide code{
-  font-family:ui-monospace,"Roboto Mono",monospace;font-size:var(--md-sys-typescale-body-small-size);
+  font-family:var(--an-mono);font-size:var(--md-sys-typescale-body-small-size);
   background:var(--md-sys-color-surface-container-lowest);color:var(--md-sys-color-on-surface);
   border-radius:var(--md-sys-shape-corner-extra-small);
   padding:var(--md-sys-space25) var(--md-sys-space75);user-select:all;

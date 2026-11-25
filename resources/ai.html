@@ -25,7 +25,7 @@
      轮询失败（非 200 / fetch reject）：状态 chip 转错误态 + 一次性内联提示，保留最后数据，
        不刷屏 snackbar。fetch 收 401 JSON（会话过期）：停止轮询 + 常驻内联横幅（含
        /login 链接），不刷屏 snackbar；文档级 303 → /login 由服务端门管辖，本页不管。
-     自包含单文件：无外部资源（无 CDN / 无 webfont）。
+     自包含单文件：零外链（无 CDN；Maple Mono 子集经同源 /dashboard/fonts/* 投递，非外链）。
      设计血统：与 resources/login.html 同一 M3 令牌契约——形状/间距/排版/状态/动效令牌 +
      暗色基准表 + @media(prefers-color-scheme:light) 亮色覆盖表**整表逐字沿用**（令牌名与
      数值两主题一致，暗色为基准）；display-small / title-medium 两枚为 M3 baseline 字阶
@@ -41,10 +41,11 @@
    ① M3 TOKEN 层 —— 与 login.html 同一数值契约，整表逐字沿用；两主题整表定义
    ============================================================ */
 :root{
-  /* 字体：系统栈（本页零 webfont；家族序与 login --an-font 逐字一致） */
-  --an-font:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;
-  /* 数字栈：与 login .guide code 同族等宽 + 表格数字对齐 */
-  --an-num:ui-monospace,"Roboto Mono","Noto Sans Mono",monospace;
+  /* 字体：规范正文栈（_std_general.md §HTML设计规范：正文 NotoSans 领头；
+     零外链；Maple Mono Latin 层由同源 woff2 提供（见下方 @font-face），其余依赖本机字体解析） */
+  --an-font:"Noto Sans","Noto Sans SC","Noto Sans CJK SC","Noto Sans JP","Roboto Flex",Roboto,system-ui,-apple-system,"Segoe UI",Arial,"PingFang SC","Microsoft YaHei",sans-serif;
+  /* 数字/代码栈：规范等宽栈（_std_general.md：代码/数字 Maple Mono 领头）+ 表格数字对齐 */
+  --an-num:"Maple Mono","Maple Mono NF",Roboto Mono,ui-monospace,"SFMono-Regular",Consolas,monospace;
 
   --md-sys-shape-corner-none:0px;            --md-sys-shape-corner-extra-small:4px;
   --md-sys-shape-corner-small:8px;           --md-sys-shape-corner-medium:12px;
@@ -91,6 +92,10 @@
   --md-sys-typescale-title-medium-size:16px;   --md-sys-typescale-title-medium-line-height:24px;
   --md-sys-typescale-title-medium-weight:500;
 }
+
+/* Maple Mono 子集（Latin/标点/箭头/制表符，woff2 同源投递 /dashboard/fonts/*，路由属主 src/api.rs）；unicode-range 外字符（含 CJK）按 --an-* 栈向后回退 */
+@font-face{font-family:"Maple Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/dashboard/fonts/maple-mono-regular.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+2000-206F,U+2190-21FF,U+2212,U+25A0-25FF}
+@font-face{font-family:"Maple Mono";font-style:normal;font-weight:500;font-display:swap;src:url("/dashboard/fonts/maple-mono-medium.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+2000-206F,U+2190-21FF,U+2212,U+25A0-25FF}
 
 /* ===== 主题 A：暗色 —— 基准表（OS 未偏好亮色时生效；prime dark 同表） ===== */
 :root{
@@ -190,15 +195,50 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
 .chip .dot{width:7px;height:7px;border-radius:var(--md-sys-shape-corner-full);background:currentColor}
 .chip.bad{background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container)}
 
+/* 正文宽度四挡 segmented（header 内右对齐；MD3 outlined 段组，选中=secondary-container，
+   选中态只靠底色+文字反转，不加彩色描边） */
+.seg{
+  margin-inline-start:auto;flex:none;display:inline-flex;
+  border:1px solid var(--md-sys-color-outline);
+  border-radius:var(--md-sys-shape-corner-full);overflow:hidden;
+}
+.seg button{
+  appearance:none;-webkit-appearance:none;border:0;background:transparent;cursor:pointer;
+  padding:6px var(--md-sys-space150);color:var(--md-sys-color-on-surface-variant);
+  font-family:inherit;
+  font-size:var(--md-sys-typescale-label-small-size);line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);letter-spacing:var(--md-sys-typescale-label-small-tracking);
+  transition:background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+             color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.seg button + button{border-inline-start:1px solid var(--md-sys-color-outline)}
+.seg button:hover{background:color-mix(in srgb,var(--md-sys-color-on-surface) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+.seg button.is-selected{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
+.seg button:focus-visible{
+  outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);
+  outline-offset:calc(0px - var(--md-sys-state-focus-thickness) - var(--md-sys-state-focus-outer-offset));
+}
+/* 窄屏 header 换行容纳 segmented（不遮挡既有标题/chip） */
+@media (max-width:680px){
+  .bar{height:auto;min-height:64px;flex-wrap:wrap;row-gap:var(--md-sys-space75);
+       padding-block:var(--md-sys-space100)}
+}
+
 /* ============================================================
    ④ 主版面（wrap → 轮询内联提示 → KPI 网格 → 图表面板 → 双配置面板）
    ============================================================ */
 .wrap{
-  position:relative;z-index:1;max-width:1080px;margin:0 auto;
+  position:relative;z-index:1;max-width:1600px;margin:0 auto;
   display:flex;flex-direction:column;gap:var(--md-sys-space150);
   padding:var(--md-sys-space150) var(--md-sys-space200)
           calc(var(--md-sys-space400) + env(safe-area-inset-bottom));
 }
+/* 正文宽度四挡（_std_general.md §HTML设计规范）：html[data-width] 由页尾属主脚本写入，
+   无属性时默认 1600；720/1600/1920/无限制(full) */
+html[data-width="720"]  .wrap{max-width:720px}
+html[data-width="1600"] .wrap{max-width:1600px}
+html[data-width="1920"] .wrap{max-width:1920px}
+html[data-width="full"] .wrap{max-width:none}
 .notice{
   display:flex;align-items:flex-start;gap:var(--md-sys-space100);
   padding:var(--md-sys-space100) var(--md-sys-space150);
@@ -572,7 +612,7 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
 
 @media (prefers-reduced-motion:reduce){
   .card{animation:none}
-  .btn::after,.iconbtn::after,.fldend::after,.tbtn::after,.fld label,.fld::after,.chip,.snackbar{transition:none}
+  .btn::after,.iconbtn::after,.fldend::after,.tbtn::after,.fld label,.fld::after,.chip,.snackbar,.seg button{transition:none}
 }
 </style>
 </head>
@@ -591,6 +631,13 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
   <span class="chip" id="chip" role="status" aria-live="polite">
     <span class="dot" aria-hidden="true"></span><span id="chipText">连接中…</span>
   </span>
+  <!-- 正文宽度四挡偏好（_std_general.md §HTML设计规范；属主脚本在页尾，?width= 深链可验证） -->
+  <div class="seg" id="width-pref" role="group" aria-label="正文宽度">
+    <button type="button" data-width="720" aria-pressed="false">720</button>
+    <button type="button" data-width="1600" aria-pressed="false">1600</button>
+    <button type="button" data-width="1920" aria-pressed="false">1920</button>
+    <button type="button" data-width="full" aria-pressed="false">无限制</button>
+  </div>
 </header>
 
 <main class="wrap">
@@ -1486,6 +1533,33 @@ svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-wid
   poll();
   pollTimer = setInterval(poll, 1000);
   window.addEventListener("resize", drawChart);
+})();
+</script>
+<script>
+// 正文宽度四挡偏好属主（_std_general.md §HTML设计规范）：?width= 深链 > localStorage > 默认 1600；
+// 写 html[data-width] 由 ④ 主版面 CSS 消费，header 内 segmented 同步选中态（aria-pressed + is-selected）。
+(function () {
+  "use strict";
+  var KEY = "md-page-width", VALID = ["720", "1600", "1920", "full"];
+  var q = new URLSearchParams(location.search).get("width");
+  var saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (e) { /* 隐私模式等：按默认挡 */ }
+  var cur = VALID.indexOf(q) >= 0 ? q : (VALID.indexOf(saved) >= 0 ? saved : "1600");
+  function apply(v) {
+    document.documentElement.dataset.width = v;
+    document.querySelectorAll("#width-pref button").forEach(function (b) {
+      var on = b.dataset.width === v;
+      b.classList.toggle("is-selected", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+  }
+  document.querySelectorAll("#width-pref button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      try { localStorage.setItem(KEY, b.dataset.width); } catch (e) { /* 写入失败仅丢持久化 */ }
+      apply(b.dataset.width);
+    });
+  });
+  apply(cur);
 })();
 </script>
 </body>

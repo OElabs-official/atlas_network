@@ -28,7 +28,7 @@
        轮询恒 cache:"no-store"；401 → 停全部轮询 + 常驻横幅 + /login?next=/dashboard/net.html；
        写请求在途禁用对应控件防双击；所有动态值仅 textContent 入 DOM（XSS 纪律）。
      门控：auth 启用时未认证 HTML GET 本页 → 服务端门 303 /login?next=/dashboard/net.html。
-     自包含单文件：无外部资源（无 CDN / 无 webfont）。
+     自包含单文件：零外链（无 CDN；Maple Mono 子集经同源 /dashboard/fonts/* 投递，非外链）。
       设计血统：与 resources/login.html、resources/ai.html 同一 M3 令牌契约——① 层
       整表逐字沿用（暗色基准表 + prefers-color-scheme:light 亮色覆盖，令牌名两主题
       整表不变）。
@@ -45,8 +45,10 @@
    ① M3 TOKEN 层 —— 与 prime dashboard.html 同一数值契约；两主题整表定义
    ============================================================ */
 :root{
-  /* 字体：系统栈（本页零 webfont；家族序参照 prime --d4-font / agentflow --e-font） */
-  --an-font:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;
+  /* 字体：正文 NotoSans 领头 / 代码 Maple Mono 领头（_std_general.md §HTML设计规范；
+     零外链；Maple Mono Latin 层由同源 woff2 提供（见下方 @font-face），其余依赖本机字体、未装时逐级回退系统栈；家族序参照 prime --d4-font / agentflow --e-font） */
+  --an-font:"Noto Sans","Noto Sans SC","Noto Sans CJK SC","Noto Sans JP","Roboto Flex",Roboto,system-ui,-apple-system,"Segoe UI",Arial,"PingFang SC","Microsoft YaHei",sans-serif;
+  --an-mono:"Maple Mono","Maple Mono NF",Roboto Mono,ui-monospace,"SFMono-Regular",Consolas,monospace;
 
   --md-sys-shape-corner-none:0px;            --md-sys-shape-corner-extra-small:4px;
   --md-sys-shape-corner-small:8px;           --md-sys-shape-corner-medium:12px;
@@ -89,6 +91,10 @@
   --md-sys-typescale-label-small-size:13px;    --md-sys-typescale-label-small-line-height:18px;
   --md-sys-typescale-label-small-weight:500;   --md-sys-typescale-label-small-tracking:.1px;
 }
+
+/* Maple Mono 子集（Latin/标点/箭头/制表符，woff2 同源投递 /dashboard/fonts/*，路由属主 src/api.rs）；unicode-range 外字符（含 CJK）按 --an-* 栈向后回退 */
+@font-face{font-family:"Maple Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/dashboard/fonts/maple-mono-regular.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+2000-206F,U+2190-21FF,U+2212,U+25A0-25FF}
+@font-face{font-family:"Maple Mono";font-style:normal;font-weight:500;font-display:swap;src:url("/dashboard/fonts/maple-mono-medium.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+2000-206F,U+2190-21FF,U+2212,U+25A0-25FF}
 
 /* ===== 主题 A：暗色 —— 基准表（OS 未偏好亮色时生效；prime dark 同表） ===== */
 :root{
@@ -139,7 +145,7 @@
 html,body{min-height:100%}
 body{
   min-height:100dvh;display:flex;flex-direction:column;gap:var(--md-sys-space300);
-  max-width:1080px;margin:0 auto;width:100%;
+  max-width:1600px;margin:0 auto;width:100%; /* 默认正文宽度 1600（§HTML设计规范）；四挡见下方 data-width */
   padding:var(--md-sys-space250) var(--md-sys-space200)
            calc(var(--md-sys-space250) + env(safe-area-inset-bottom));
   background:var(--md-sys-color-background);color:var(--md-sys-color-on-background);
@@ -150,6 +156,13 @@ body{
 }
 [hidden]{display:none !important}
 ::selection{background:var(--md-sys-color-primary-container);color:var(--md-sys-color-on-primary-container)}
+
+/* 正文宽度四挡（_std_general.md §HTML设计规范）：html[data-width] 由页尾属主脚本
+   （?width= 深链 > localStorage > 默认 1600）写入；无属性=默认 1600（body 基准值） */
+html[data-width="720"] body{max-width:720px}
+html[data-width="1600"] body{max-width:1600px}
+html[data-width="1920"] body{max-width:1920px}
+html[data-width="full"] body{max-width:none}
 
 /* 页头：标题 + 名片三字段（GET /id 实值，data-idcard 为 JS 填充锚）+ 互链位 */
 header.bar{display:flex;flex-direction:column;gap:var(--md-sys-space75)}
@@ -167,6 +180,39 @@ header.bar .idcard{
   letter-spacing:var(--md-sys-typescale-label-small-tracking);
 }
 header.bar nav{display:flex;gap:var(--md-sys-space100)}
+
+/* 正文宽度四挡 segmented（§HTML设计规范；页脚模板的页头版）：M3 outlined 分段钮，
+   几何抄 .tbtn 同族（32px 高 / label-small 字级），状态层走 on-surface 透明度阶梯 */
+header.bar .seg{
+  align-self:flex-end;display:inline-flex;align-items:stretch;
+  border:1px solid var(--md-sys-color-outline-variant);
+  border-radius:var(--md-sys-shape-corner-full);
+  background:var(--md-sys-color-surface-container);
+}
+header.bar .seg button{
+  position:relative;display:inline-flex;align-items:center;justify-content:center;
+  height:32px;padding:0 var(--md-sys-space150);border:none;cursor:pointer;isolation:isolate;
+  background:transparent;color:var(--md-sys-color-on-surface-variant);
+  font-family:inherit;
+  font-size:var(--md-sys-typescale-label-small-size);
+  line-height:var(--md-sys-typescale-label-small-line-height);
+  font-weight:var(--md-sys-typescale-label-small-weight);
+  letter-spacing:var(--md-sys-typescale-label-small-tracking);
+  touch-action:manipulation;
+  transition:background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+             color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+header.bar .seg button:first-child{border-start-start-radius:var(--md-sys-shape-corner-full);border-end-start-radius:var(--md-sys-shape-corner-full)}
+header.bar .seg button:last-child{border-start-end-radius:var(--md-sys-shape-corner-full);border-end-end-radius:var(--md-sys-shape-corner-full)}
+header.bar .seg button+button{border-inline-start:1px solid var(--md-sys-color-outline-variant)}
+header.bar .seg button::after{
+  content:"";position:absolute;inset:0;background:transparent;pointer-events:none;
+  transition:background-color var(--md-sys-motion-duration-short2) var(--md-sys-motion-easing-standard);
+}
+header.bar .seg button:hover::after{background:color-mix(in srgb,var(--md-sys-color-on-surface) calc(var(--md-sys-state-hover-opacity) * 100%),transparent)}
+header.bar .seg button:active::after{background:color-mix(in srgb,var(--md-sys-color-on-surface) calc(var(--md-sys-state-pressed-opacity) * 100%),transparent)}
+header.bar .seg button:focus-visible{outline:var(--md-sys-state-focus-thickness) solid var(--md-sys-color-primary);outline-offset:var(--md-sys-state-focus-outer-offset)}
+header.bar .seg button.is-selected{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
 
 /* 三区：section[data-region] = 渲染分区根；unavailable = 单区降级占位 */
 main{display:flex;flex-direction:column;gap:var(--md-sys-space250)}
@@ -251,7 +297,7 @@ button.chip{border:none;cursor:pointer;touch-action:manipulation}
 }
 .spec,.dom{
   overflow-wrap:anywhere;color:var(--md-sys-color-on-surface);
-  font-family:ui-monospace,"Roboto Mono","Noto Sans Mono",monospace;
+  font-family:var(--an-mono);
   font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
 }
 .note,.meta{
@@ -418,7 +464,7 @@ button.chip{border:none;cursor:pointer;touch-action:manipulation}
 }
 .help pre{
   white-space:pre-wrap;overflow-wrap:anywhere;
-  font-family:ui-monospace,"Roboto Mono","Noto Sans Mono",monospace;
+  font-family:var(--an-mono);
   color:var(--md-sys-color-on-surface-variant);
   font-size:var(--md-sys-typescale-body-small-size);line-height:var(--md-sys-typescale-body-small-line-height);
 }
@@ -456,6 +502,14 @@ button.chip{border:none;cursor:pointer;touch-action:manipulation}
     <a class="chip" href="/dashboard/ai.html">AI 中继</a>
     <button class="chip" id="logout" type="button">退出登录</button>
   </nav>
+  <!-- 正文宽度四挡（_std_general.md §HTML设计规范）：属主脚本在页尾，
+       ?width= 深链 > localStorage > 默认 1600；选中态=aria-pressed + .is-selected -->
+  <div class="seg" id="width-pref" role="group" aria-label="正文宽度">
+    <button type="button" data-width="720" aria-pressed="false">720</button>
+    <button type="button" data-width="1600" aria-pressed="false">1600</button>
+    <button type="button" data-width="1920" aria-pressed="false">1920</button>
+    <button type="button" data-width="full" aria-pressed="false">无限制</button>
+  </div>
 </header>
 
 <main>
@@ -945,6 +999,36 @@ C 区（域名）：  单一主机名。</pre>
     setInterval(loadProxy, 2000),
     setInterval(loadDomains, 2000)
   );
+})();
+</script>
+<script>
+// 正文宽度四挡偏好属主（_std_general.md §HTML设计规范，模板 template.html 同法）：
+// ?width= 深链 > localStorage('md-page-width') > 默认 1600；写 html[data-width]
+// 由 ② 骨架四挡选择器消费，页头 segmented 同步选中态（aria-pressed + .is-selected）。
+(function () {
+  "use strict";
+  var KEY = "md-page-width", VALID = ["720", "1600", "1920", "full"];
+  var q = new URLSearchParams(location.search).get("width");
+  var saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (e) { /* 隐私模式等：视作无存档 */ }
+  var cur = VALID.indexOf(q) >= 0 ? q : (VALID.indexOf(saved) >= 0 ? saved : "1600");
+  function apply(v) {
+    document.documentElement.dataset.width = v;
+    var btns = document.querySelectorAll("#width-pref button");
+    for (var i = 0; i < btns.length; i++) {
+      var on = btns[i].dataset.width === v;
+      btns[i].classList.toggle("is-selected", on);
+      btns[i].setAttribute("aria-pressed", String(on));
+    }
+  }
+  var segBtns = document.querySelectorAll("#width-pref button");
+  for (var i = 0; i < segBtns.length; i++) {
+    segBtns[i].addEventListener("click", function () {
+      try { localStorage.setItem(KEY, this.dataset.width); } catch (e) {}
+      apply(this.dataset.width);
+    });
+  }
+  apply(cur);
 })();
 </script>
 </body>

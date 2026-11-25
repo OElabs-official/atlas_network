@@ -305,7 +305,8 @@ async fn main() -> std::io::Result<()> {
     let http_srv = web::HttpServer::new(async move |_| {
         let st = (*Arc::clone(&http_state)).clone();
         web::App::<prelude::AppState>::new()
-            // 认证门控唯一中间件层（allowlist /login、/logout、/v1；auth 未启用直通）
+            // 认证门控唯一中间件层（allowlist 见 auth::gate_allowlisted：/login、
+            // /logout、/v1、/dashboard/fonts；auth 未启用直通）
             .middleware(web::middleware::from_fn(auth::gate_fn))
             .configure(api::config_router)
             .build_with::<()>(st)

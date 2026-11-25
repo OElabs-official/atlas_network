@@ -11,8 +11,10 @@
 //! - **会话**：[`session::SessionStore`] 多会话表（R1 修订：agentflow 单槽互踢
 //!   语义**不继承**），内存态不落盘 = 进程重启全部失效；cookie 带 Max-Age
 //!   （`session_ttl_secs`，默认 30d）+ 滑动续期。
-//! - **门控**：控制面 = main.rs 单一 `from_fn` 中间件 [`gate_fn`]（allowlist：
-//!   `/login`、`/logout`、`/v1` 前缀；`/v1` 由 [`relay_authorize`] 自查 Bearer）；
+//! - **门控**：控制面 = main.rs 单一 `from_fn` 中间件 [`gate_fn`]（allowlist 见
+//!   [`gate_allowlisted`]：`/login`、`/logout`、`/v1` 前缀（`/v1` 由
+//!   [`relay_authorize`] 自查 Bearer）、`/dashboard/fonts` 前缀（登录页内嵌
+//!   字体资产，未登录须可取））；
 //!   反代面 = 后续工作包在 proxy_handler 顶部调用 [`gate_proxy`]。
 //!   未认证 HTML GET → 303 `/login?next=<编码原路径>`（白名单防开放重定向）；
 //!   其余 → 401 `{"error":"unauthorized"}`。
@@ -203,9 +205,20 @@ pub fn config() -> &'static AuthCfg {
     AUTH_CFG.get_or_init(load)
 }
 
+/// 门控 allowlist 判定（[`gate_fn`] 与 api 测试同形中间件共用单一真相源）：
+/// `/login`、`/logout` 门户端点、`/v1` 前缀（中继自查 Bearer）、
+/// `/dashboard/fonts` 前缀（登录页内嵌字体资产，未登录亦须可取，否则登录
+/// 门户字体回落）。
+pub(crate) fn gate_allowlisted(path: &str) -> bool {
+    path == "/login"
+        || path == "/logout"
+        || path.starts_with("/v1")
+        || path.starts_with("/dashboard/fonts")
+}
+
 /// 控制面门控中间件（main.rs 唯一 `.wrap` 层，`from_fn` 短路形）。
-/// allowlist：`/login`、`/logout`、`/v1` 前缀（中继自查 Bearer）；其余请求过
-/// [`gate_api`]——命中拒绝即短路应答，不进 handler。auth 未启用时直通，
+/// allowlist（[`gate_allowlisted`]）内的请求直通；其余请求过 [`gate_api`]——
+/// 命中拒绝即短路应答，不进 handler。auth 未启用时直通，
 /// 现网零回归。ntex 4.6 的 ServiceConfig 无 middleware()，故本层挂在 App 上。
 pub async fn gate_fn<S>(
     req: web::WebRequest,
@@ -216,7 +229,7 @@ where
     S::Error: web::WebResponseError<crate::prelude::AppState, web::DefaultError>,
 {
     let path = req.path();
-    if path == "/login" || path == "/logout" || path.starts_with("/v1") {
+    if gate_allowlisted(path) {
         return next.call(req).await;
     }
     let (http_req, payload, rstate) = req.into_parts();
@@ -297,6 +310,27 @@ mod tests {
         assert!(c.relay.enabled);
         assert_eq!(c.relay.tokens.len(), 1, "无 token/空 token/非对象条目逐个剔除");
         assert_eq!(c.relay.tokens[0].name, "dev");
+    }
+
+    #[test]
+    fn allowlist矩阵_fonts前缀直通页面仍过门() {
+        // 直通位：门户两端点 + /v1 前缀（中继自查）+ /dashboard/fonts 前缀
+        // （登录页字体，未登录可取）。
+        assert!(gate_allowlisted("/login"));
+        assert!(gate_allowlisted("/logout"));
+        assert!(gate_allowlisted("/v1/chat/completions"));
+        assert!(gate_allowlisted("/dashboard/fonts/maple-mono-regular.woff2"));
+        assert!(gate_allowlisted("/dashboard/fonts/maple-mono-medium.woff2"));
+        // 门前位：根路径/名片/业务面/仪表板页仍由 gate_fn 送 gate_api。
+        assert!(!gate_allowlisted("/"));
+        assert!(!gate_allowlisted("/id"));
+        assert!(!gate_allowlisted("/devices"));
+        assert!(!gate_allowlisted("/dashboard/ai.html"));
+        assert!(!gate_allowlisted("/dashboard/net.html"));
+        assert!(
+            gate_allowlisted("/dashboard/fonts.css"),
+            "前缀直通为字符串前缀语义（与 /v1 同形）：多放行只会 404，不会漏门"
+        );
     }
 
     #[test]
